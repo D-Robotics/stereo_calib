@@ -27,6 +27,7 @@ import re
 import shutil
 
 import cv2
+from aprilgrid import Detector
 import numpy as np
 import yaml
 
@@ -36,19 +37,32 @@ from utils.str_utils import colormsg
 
 parser = argparse.ArgumentParser(description="Stereo Calib")
 parser.add_argument("--raw_dir", type=str, default=r'./data/calib_imgs/raw', help='raw image dir')
-parser.add_argument("--row", type=int, default=12, help='the number of squares in a row of the chessboard')
-parser.add_argument("--col", type=int, default=9, help='the number of squares in a col chessboard')
-parser.add_argument("--block_size", type=int, default=100, help='chessboard block size')
+parser.add_argument("--board_type", type=str, default="chessboard", choices=["chessboard", "aprilgrid"],
+                    help="calibration board type")
+parser.add_argument("--row", type=int, default=20, help="chessboard: inner corners per row; aprilgrid: tags per row")
+parser.add_argument("--col", type=int, default=11, help="chessboard: inner corners per col; aprilgrid: tags per col")
+parser.add_argument("--block_size", type=int, default=60, help='chessboard block size')
 parser.add_argument("--left_down", action="store_true",
                     help='left up right down left_down=False; left down right up left_down=True')
+parser.add_argument("--tag_size", type=int, default=70, help="aprilgrid tag size")
+parser.add_argument("--tag_space", type=int, default=21, help="aprilgrid tag spacing, same unit as tag_size")
+parser.add_argument("--dictionary", type=str, default="t36h11", help="aprilgrid dictionary, e.g. t36h11 or t36h11b1")
 parser.add_argument("--rect_w", type=int, default=-1, help='rectify image width')
 parser.add_argument("--rect_h", type=int, default=-1, help='rectify image height')
 parser.add_argument("--model", type=str, default='pinhole', help='opt [pinhole, fish]')
-parser.add_argument("--fov_scale", type=float, default=0.8, help='fisheye rectify fov scale')
 parser.add_argument("--pose_view", type=str, default="camera", choices=["camera", "board"],
-                    help="camera: draw camera poses in board frame; board: draw board poses in camera frame"
-                    )
+                    help="camera: draw camera poses in board frame; board: draw board poses in camera frame")
+parser.add_argument("--fish_fill_duplicate_points", action="store_true",
+                    help="Only for experiment: duplicate AprilGrid stereo points to make every frame have the same point count.")
 args = parser.parse_args()
+# args.raw_dir = r'D:\3_HoBot\3_RDK_X3_X5\14_Stereo\data\SRHB8A261800212R\sy_ISP\RgbCalibPicture\raw'
+# args.raw_dir = r'D:\3_HoBot\3_RDK_X3_X5\14_Stereo\data\SRHB8A261800212R\sy_ISP\select\raw'
+# args.raw_dir = r'D:\3_HoBot\3_RDK_X3_X5\14_Stereo\data\calib_husq_#20_all\calib_husq_#20_multiangle\raw'
+# args.raw_dir = r'D:\3_HoBot\3_RDK_X3_X5\14_Stereo\data\calib_gmsl_gy\raw'
+# args.board_type = r'aprilgrid'
+# args.model = 'pinhole'
+# args.row = 11
+# args.col = 8
 
 
 class StereoCalib:
@@ -62,6 +76,8 @@ class StereoCalib:
         self.rvecs = self.tvecs = None
         self.perViewErrors = None
         self.reproj_err_stereo = None
+        self.debug_aprilgrid_object_points = None
+        self.fov_scale = None
 
         # 校正后的参数，可用于视差转深度
         self.Focal = self.B = self.cx = self.cy = self.doffs = None
@@ -146,7 +162,7 @@ class StereoCalib:
                     'Origin Size': f'[{self.width_l}, {self.height_l}]',
                     'Calib Size': f'[{args.rect_w}, {args.rect_h}]',
                     'Model': args.model,
-                    'Fov Scale': args.fov_scale
+                    'Fov Scale': self.fov_scale
                 },
                 'Left': {
                     'Width': self.width_l,
@@ -238,7 +254,7 @@ stereo0:
     rostopic: /cam1/image_raw
 """
         if args.model == 'fish':
-            txt_data += f'    fov_scale: {args.fov_scale}'
+            txt_data += f'    fov_scale: {self.fov_scale}'
 
         if path_save is not None:
             with open(path_save, 'w', encoding='utf-8') as f:
@@ -288,6 +304,61 @@ stereo0:
         print(f'-- Vertical FOV:   {VFOV:.2f}°')
         print(f'-- Diagonal FOV:   {DFOV:.2f}°')
 
+    def has_black_border_after_rectify(self, map1, map2, image_size):
+        """Check whether rectified image has invalid black border."""
+        width, height = image_size
+
+        valid = (
+                (map1 >= 0) &
+                (map1 < width) &
+                (map2 >= 0) &
+                (map2 < height)
+        )
+
+        top_valid = np.all(valid[0, :])
+        bottom_valid = np.all(valid[-1, :])
+        left_valid = np.all(valid[:, 0])
+        right_valid = np.all(valid[:, -1])
+
+        return not (top_valid and bottom_valid and left_valid and right_valid)
+
+    def find_max_valid_fov_scale(self, size, new_size, flags, balance=0.0):
+        """Find the largest fov_scale without black border for fisheye stereoRectify."""
+
+        best_fov_scale = 1.0
+
+        for fov_scale in np.arange(1.0, 0.1, -0.01):
+            R1, R2, P1, P2, Q = cv2.fisheye.stereoRectify(
+                self.intr_l,
+                self.distort_l,
+                self.intr_r,
+                self.distort_r,
+                size,
+                self.R,
+                self.t,
+                flags=flags,
+                newImageSize=new_size,
+                balance=balance,
+                fov_scale=float(fov_scale)
+            )
+
+            map1_l, map2_l = cv2.fisheye.initUndistortRectifyMap(
+                self.intr_l, self.distort_l, R1, P1, new_size, cv2.CV_32F
+            )
+            map1_r, map2_r = cv2.fisheye.initUndistortRectifyMap(
+                self.intr_r, self.distort_r, R2, P2, new_size, cv2.CV_32F
+            )
+
+            left_has_black = self.has_black_border_after_rectify(map1_l, map2_l, size)
+            right_has_black = self.has_black_border_after_rectify(map1_r, map2_r, size)
+
+            if not left_has_black and not right_has_black:
+                best_fov_scale = float(fov_scale)
+                break
+
+        print(f"-- Auto selected fisheye fov_scale: {best_fov_scale:.3f}")
+        return best_fov_scale
+
     def calc_map(self):
         if self.intr_l is None:
             raise ValueError('Internal and external parameters are not calculated!')
@@ -320,7 +391,13 @@ stereo0:
         elif args.model == 'fish':
             flags = cv2.fisheye.CALIB_ZERO_DISPARITY  # 主点一致
             balance = 0
-            fov_scale = args.fov_scale
+            fov_scale = self.find_max_valid_fov_scale(
+                size=size,
+                new_size=new_size,
+                flags=flags,
+                balance=balance
+            )
+            self.fov_scale = fov_scale
             print(f'--fov_scale: {fov_scale}')
             R1, R2, P1, P2, Q = cv2.fisheye.stereoRectify(self.intr_l, self.distort_l, self.intr_r, self.distort_r,
                                                           size, self.R, self.t, flags=flags, newImageSize=new_size,
@@ -415,32 +492,70 @@ stereo0:
 
         return np.array(per_view_left), np.array(per_view_right)
 
-    def draw_reproject_overlay(self, img_gray, corners_detected, corners_reproj, save_path):
-        """Draw detected corners and reprojected corners on distorted raw image."""
+    def draw_reproject_overlay(
+            self,
+            img_gray,
+            corners_detected,
+            corners_reproj,
+            save_path,
+            error_threshold=0.5):
+        """Draw detected/reprojected corners and highlight large reprojection errors."""
         img_vis = cv2.cvtColor(img_gray, cv2.COLOR_GRAY2BGR)
 
-        detected = corners_detected.reshape(-1, 2)
-        reproj = corners_reproj.reshape(-1, 2)
+        detected = np.asarray(corners_detected, dtype=np.float64).reshape(-1, 2)
+        reproj = np.asarray(corners_reproj, dtype=np.float64).reshape(-1, 2)
 
-        for p_det, p_rep in zip(detected, reproj):
+        errors = np.linalg.norm(detected - reproj, axis=1)
+        bad_count = int(np.sum(errors > error_threshold))
+
+        for idx, (p_det, p_rep, err) in enumerate(zip(detected, reproj, errors)):
             x1, y1 = int(round(p_det[0])), int(round(p_det[1]))
             x2, y2 = int(round(p_rep[0])), int(round(p_rep[1]))
 
-            # Green: detected corner
-            cv2.circle(img_vis, (x1, y1), 4, (0, 255, 0), -1)
+            if err > 5.0:
+                cv2.circle(img_vis, (x1, y1), 10, (0, 0, 255), 2)
+                cv2.circle(img_vis, (x2, y2), 7, (0, 0, 255), -1)
+                cv2.line(img_vis, (x1, y1), (x2, y2), (0, 0, 255), 2)
+            elif err > error_threshold:
+                # Bad point: highlight with yellow circle and red line.
+                cv2.circle(img_vis, (x1, y1), 8, (0, 255, 255), 2)
+                cv2.circle(img_vis, (x2, y2), 5, (0, 0, 255), -1)
+                cv2.line(img_vis, (x1, y1), (x2, y2), (0, 0, 255), 2)
 
-            # Red: reprojected corner
-            cv2.circle(img_vis, (x2, y2), 3, (0, 0, 255), -1)
+                cv2.putText(
+                    img_vis,
+                    f"{err:.2f}",
+                    (x1 + 6, y1 - 6),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    (0, 255, 255),
+                    2
+                )
+            else:
+                # Normal point.
+                cv2.circle(img_vis, (x1, y1), 3, (0, 255, 0), -1)
+                cv2.circle(img_vis, (x2, y2), 2, (0, 0, 255), -1)
+                cv2.line(img_vis, (x1, y1), (x2, y2), (255, 0, 0), 1)
 
-            # Blue: reprojection error line
-            cv2.line(img_vis, (x1, y1), (x2, y2), (255, 0, 0), 1)
+                cv2.putText(
+                    img_vis,
+                    f"{err:.2f}",
+                    (x1 + 6, y1 - 6),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    (0, 255, 0),
+                    2
+                )
+
+        mean_err = float(np.mean(errors))
+        max_err = float(np.max(errors))
 
         cv2.putText(
             img_vis,
-            "green: detected, red: reprojected",
+            f"green=detected red=reprojected | mean={mean_err:.3f}px max={max_err:.3f}px bad>{error_threshold:.1f}px: {bad_count}",
             (20, 40),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.8,
+            0.7,
             (255, 255, 255),
             2
         )
@@ -455,7 +570,8 @@ stereo0:
             save_path,
             title="corner distribution",
             grid_rows=6,
-            grid_cols=8):
+            grid_cols=8,
+            stereo_rms=None):
         """Draw Kalibr-style corner coverage with reprojection error colorbar."""
         width, height = image_size
 
@@ -515,10 +631,13 @@ stereo0:
         ax.set_xlim(0, width)
         ax.set_ylim(height, 0)
         ax.set_aspect("equal")
-        ax.set_title(
+        title_text = (
             f"{title}\n"
             f"mean={mean_err:.3f}px, median={median_err:.3f}px, max={max_err:.3f}px"
         )
+        if stereo_rms is not None:
+            title_text += f"\nstereo RMS={stereo_rms:.3f}px"
+        ax.set_title(title_text)
 
         # Draw background grid, color means mean reprojection error in each cell
         vmax = max(1.0, np.percentile(err_all, 95))
@@ -606,7 +725,8 @@ stereo0:
             self,
             per_image_errors,
             save_path,
-            title="Reprojection error per image"):
+            title="Reprojection error per image",
+            ymax=None):
         """Draw MATLAB-style reprojection error bar chart."""
 
         per_image_errors = np.asarray(per_image_errors, dtype=np.float64).reshape(-1)
@@ -638,6 +758,79 @@ stereo0:
         ax.set_title(title)
         ax.set_xlabel("Image index")
         ax.set_ylabel("RMS reprojection error / px")
+        if ymax is not None:
+            ax.set_ylim(0, ymax)
+        ax.set_xticks(img_ids)
+        ax.set_xticklabels([str(i) for i in img_ids])
+
+        ax.grid(True, axis="y", linestyle="--", alpha=0.4)
+        ax.legend()
+
+        plt.tight_layout()
+        plt.savefig(save_path, dpi=200)
+        plt.close()
+
+    def draw_reprojection_error_lr_compare(
+            self,
+            per_image_errors_left,
+            per_image_errors_right,
+            save_path,
+            title="Left/Right RMS reprojection error comparison",
+            ymax=None):
+        """Draw left/right per-image RMS reprojection error line chart."""
+
+        left_errors = np.asarray(per_image_errors_left, dtype=np.float64).reshape(-1)
+        right_errors = np.asarray(per_image_errors_right, dtype=np.float64).reshape(-1)
+
+        if len(left_errors) != len(right_errors):
+            raise ValueError(
+                f"Left/right error size mismatch: "
+                f"{len(left_errors)} vs {len(right_errors)}"
+            )
+
+        img_ids = np.arange(1, len(left_errors) + 1)
+
+        fig, ax = plt.subplots(figsize=(14, 5))
+
+        ax.plot(
+            img_ids,
+            left_errors,
+            marker="o",
+            linewidth=2,
+            label=f"Left RMS, mean={np.mean(left_errors):.3f}px"
+        )
+
+        ax.plot(
+            img_ids,
+            right_errors,
+            marker="s",
+            linewidth=2,
+            label=f"Right RMS, mean={np.mean(right_errors):.3f}px"
+        )
+
+        diff_mean = float(np.mean(right_errors - left_errors))
+
+        ax.axhline(
+            np.mean(left_errors),
+            linestyle="--",
+            linewidth=1,
+            alpha=0.6
+        )
+
+        ax.axhline(
+            np.mean(right_errors),
+            linestyle="--",
+            linewidth=1,
+            alpha=0.6
+        )
+
+        ax.set_title(f"{title}\nmean(right-left)={diff_mean:.3f}px")
+        ax.set_xlabel("Image index")
+        ax.set_ylabel("RMS reprojection error / px")
+
+        if ymax is not None:
+            ax.set_ylim(0, ymax)
+
         ax.set_xticks(img_ids)
         ax.set_xticklabels([str(i) for i in img_ids])
 
@@ -672,8 +865,8 @@ stereo0:
         fig = plt.figure(figsize=(12, 9))
         ax = fig.add_subplot(111, projection='3d')
 
-        board_w = (board_rows - 1) * block_size
-        board_h = (board_cols - 1) * block_size
+        board_w = board_rows * block_size
+        board_h = board_cols * block_size
 
         def cv_to_vis_points(points_cv):
             """Convert OpenCV coordinates to visualization coordinates."""
@@ -1003,6 +1196,8 @@ stereo0:
 
         per_view_left = []
         per_view_right = []
+        all_err_left = []
+        all_err_right = []
 
         R_lr = self.R
         t_lr = self.t.reshape(3, 1)
@@ -1076,6 +1271,9 @@ stereo0:
             diff_l = img_l_2d - reproj_l_2d
             diff_r = img_r_2d - reproj_r_2d
 
+            all_err_left.extend(np.linalg.norm(diff_l, axis=1).tolist())
+            all_err_right.extend(np.linalg.norm(diff_r, axis=1).tolist())
+
             sq_err_l = np.sum(diff_l ** 2)
             sq_err_r = np.sum(diff_r ** 2)
 
@@ -1092,9 +1290,392 @@ stereo0:
 
         manual_stereo_rms = np.sqrt(total_sq_err / total_points)
 
-        return manual_stereo_rms, np.array(per_view_left), np.array(per_view_right)
+        mean_left_l2 = float(np.mean(all_err_left))
+        mean_right_l2 = float(np.mean(all_err_right))
 
-    def calib(self, dir_l, dir_r, row=12, col=9, block_size=20):
+        return manual_stereo_rms, np.array(per_view_left), np.array(per_view_right), mean_left_l2, mean_right_l2
+
+    def build_aprilgrid_object_points(
+            self,
+            tags_per_row,
+            tags_per_col,
+            tag_size,
+            tag_space):
+
+        tag_points = {}
+
+        tag_pitch = tag_size + tag_space
+
+        for tag_id in range(tags_per_row * tags_per_col):
+            # -----------------------------
+            # tag layout:
+            #
+            # 77 ... 87
+            # ...
+            # 11 ... 21
+            #  0 ... 10
+            # -----------------------------
+
+            tag_col = tag_id % tags_per_row
+            tag_row_from_bottom = tag_id // tags_per_row
+            tag_row_from_top = (tags_per_col - 1) - tag_row_from_bottom
+
+            x0 = tag_col * tag_pitch
+            y0 = tag_row_from_top * tag_pitch
+
+            # IMPORTANT:
+            # Must match detector corner order.
+            #
+            # aprilgrid.Detector corners order is:
+            # 0: left-bottom
+            # 1: right-bottom
+            # 2: right-top
+            # 3: left-top
+            #
+            corners_3d = np.array([
+                [x0, y0 + tag_size, 0.0],
+                [x0 + tag_size, y0 + tag_size, 0.0],
+                [x0 + tag_size, y0, 0.0],
+                [x0, y0, 0.0],
+            ], dtype=np.float32)
+
+            tag_points[tag_id] = corners_3d
+
+        return tag_points
+
+    def detect_aprilgrid_points(self, detector, gray, tag_object_points):
+        """Detect AprilGrid and return dict: tag_id -> image corners."""
+        try:
+            detections = detector.detect(gray)
+        except cv2.error as e:
+            print(f"[WARN] AprilGrid detect failed: {e}")
+            return {}
+
+        image_points = {}
+
+        for det in detections:
+            tag_id = int(det.tag_id)
+
+            if tag_id not in tag_object_points:
+                continue
+
+            corners = np.asarray(det.corners, dtype=np.float32).reshape(4, 2)
+            image_points[tag_id] = corners
+
+        return image_points
+
+    def collect_common_aprilgrid_points(
+            self,
+            image_points_l,
+            image_points_r,
+            tag_object_points,
+            min_common_tags=2):
+
+        common_tag_ids = sorted(
+            set(image_points_l.keys()) &
+            set(image_points_r.keys())
+        )
+
+        if len(common_tag_ids) < min_common_tags:
+            return None, None, None
+
+        obj_points = []
+        img_points_l = []
+        img_points_r = []
+
+        for tag_id in common_tag_ids:
+
+            obj_corners = tag_object_points[tag_id]
+            img_corners_l = image_points_l[tag_id]
+            img_corners_r = image_points_r[tag_id]
+
+            for corner_id in range(4):
+                obj_points.append(
+                    obj_corners[corner_id]
+                )
+
+                img_points_l.append(
+                    img_corners_l[corner_id]
+                )
+
+                img_points_r.append(
+                    img_corners_r[corner_id]
+                )
+
+        obj_points = np.asarray(
+            obj_points,
+            dtype=np.float32
+        ).reshape(-1, 3)
+
+        img_points_l = np.asarray(
+            img_points_l,
+            dtype=np.float32
+        ).reshape(-1, 1, 2)
+
+        img_points_r = np.asarray(
+            img_points_r,
+            dtype=np.float32
+        ).reshape(-1, 1, 2)
+
+        return obj_points, img_points_l, img_points_r
+
+    def draw_aprilgrid_detection(
+            self,
+            img_l,
+            img_r,
+            image_points_l,
+            image_points_r,
+            common_tag_ids,
+            save_path):
+        """Draw AprilGrid detection result for stereo pair."""
+        img_l_vis = cv2.cvtColor(img_l, cv2.COLOR_GRAY2BGR)
+        img_r_vis = cv2.cvtColor(img_r, cv2.COLOR_GRAY2BGR)
+
+        def draw_one_image(vis, image_points, common_tag_ids):
+            for tag_id, corners in image_points.items():
+                corners = np.asarray(corners, dtype=np.float32).reshape(4, 2)
+
+                is_common = tag_id in common_tag_ids
+                color = (0, 255, 0) if is_common else (0, 0, 255)
+
+                pts = corners.astype(np.int32).reshape(-1, 1, 2)
+                cv2.polylines(vis, [pts], True, color, 2)
+
+                center = np.mean(corners, axis=0)
+                center_pt = (int(round(center[0])), int(round(center[1])))
+
+                cv2.putText(
+                    vis,
+                    str(tag_id),
+                    center_pt,
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    color,
+                    2
+                )
+
+                for corner_id, p in enumerate(corners):
+                    pt = (int(round(p[0])), int(round(p[1])))
+
+                    cv2.circle(vis, pt, 4, color, -1)
+
+                    # image coordinate
+                    # img_text = f"({p[0]:.1f},{p[1]:.1f})"
+                    #
+                    # cv2.putText(
+                    #     vis,
+                    #     img_text,
+                    #     (pt[0] + 5, pt[1] - 5),
+                    #     cv2.FONT_HERSHEY_SIMPLEX,
+                    #     0.35,
+                    #     (0, 255, 255),
+                    #     1
+                    # )
+
+                    # 3d coordinate
+                    # if tag_id in self.debug_aprilgrid_object_points:
+                    #     obj_pt = self.debug_aprilgrid_object_points[tag_id][corner_id]
+                    #
+                    #     obj_text = f"[{obj_pt[0]:.0f},{obj_pt[1]:.0f}]"
+                    #
+                    #     cv2.putText(
+                    #         vis,
+                    #         obj_text,
+                    #         (pt[0] + 5, pt[1] + 10),
+                    #         cv2.FONT_HERSHEY_SIMPLEX,
+                    #         0.35,
+                    #         (255, 255, 0),
+                    #         1
+                    #     )
+
+                    # cv2.putText(
+                    #     vis,
+                    #     f"{tag_id}-{corner_id}",
+                    #     (pt[0] - 5, pt[1] - 15),
+                    #     cv2.FONT_HERSHEY_SIMPLEX,
+                    #     0.4,
+                    #     (255, 0, 0),
+                    #     1
+                    # )
+
+        draw_one_image(img_l_vis, image_points_l, common_tag_ids)
+        draw_one_image(img_r_vis, image_points_r, common_tag_ids)
+
+        cv2.putText(
+            img_l_vis,
+            f"Left: tags={len(image_points_l)}, common={len(common_tag_ids)}",
+            (20, 40),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (255, 255, 255),
+            2
+        )
+
+        cv2.putText(
+            img_r_vis,
+            f"Right: tags={len(image_points_r)}, common={len(common_tag_ids)}",
+            (20, 40),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (255, 255, 255),
+            2
+        )
+
+        stereo_vis = np.concatenate((img_l_vis, img_r_vis), axis=1)
+
+        cv2.imwrite(save_path, stereo_vis)
+
+        cv2.namedWindow("show aprilgrid", 0)
+        cv2.resizeWindow("show aprilgrid", 1280, 400)
+        cv2.imshow("show aprilgrid", stereo_vis)
+        cv2.waitKey(100)
+
+    def rebuild_aprilgrid_points_by_global_common_tags(
+            self,
+            pts_world,
+            pts_img_l,
+            pts_img_r,
+            tags_per_frame,
+            min_common_tags=6):
+        """Rebuild AprilGrid points using global common tags for fisheye stereoCalibrate.
+
+        Single camera calibration can use variable point counts.
+        Fisheye stereoCalibrate requires the same point count for each frame.
+        """
+        if len(tags_per_frame) == 0:
+            raise RuntimeError("No AprilGrid valid frame found.")
+
+        global_common_tag_ids = set(tags_per_frame[0])
+
+        for tag_ids in tags_per_frame[1:]:
+            global_common_tag_ids &= set(tag_ids)
+
+        global_common_tag_ids = sorted(global_common_tag_ids)
+
+        print(f"-- AprilGrid stereo global common tags: {len(global_common_tag_ids)}")
+        print(f"-- AprilGrid stereo global common points: {len(global_common_tag_ids) * 4}")
+
+        if len(global_common_tag_ids) < min_common_tags:
+            raise RuntimeError(
+                f"Too few AprilGrid global common tags for stereo calibration: "
+                f"{len(global_common_tag_ids)}"
+            )
+
+        new_pts_world = []
+        new_pts_img_l = []
+        new_pts_img_r = []
+
+        for obj_pts, img_l, img_r, tag_ids in zip(
+                pts_world, pts_img_l, pts_img_r, tags_per_frame):
+
+            obj_pts = np.asarray(obj_pts, dtype=np.float32).reshape(-1, 3)
+            img_l = np.asarray(img_l, dtype=np.float32).reshape(-1, 2)
+            img_r = np.asarray(img_r, dtype=np.float32).reshape(-1, 2)
+
+            tag_to_start_idx = {
+                tag_id: idx * 4
+                for idx, tag_id in enumerate(tag_ids)
+            }
+
+            obj_keep = []
+            img_l_keep = []
+            img_r_keep = []
+
+            for tag_id in global_common_tag_ids:
+                start = tag_to_start_idx[tag_id]
+
+                for k in range(4):
+                    obj_keep.append(obj_pts[start + k])
+                    img_l_keep.append(img_l[start + k])
+                    img_r_keep.append(img_r[start + k])
+
+            new_pts_world.append(
+                np.asarray(obj_keep, dtype=np.float32).reshape(-1, 3)
+            )
+            new_pts_img_l.append(
+                np.asarray(img_l_keep, dtype=np.float32).reshape(-1, 1, 2)
+            )
+            new_pts_img_r.append(
+                np.asarray(img_r_keep, dtype=np.float32).reshape(-1, 1, 2)
+            )
+
+        return new_pts_world, new_pts_img_l, new_pts_img_r
+
+    def rebuild_aprilgrid_points_by_duplicate_padding(
+            self,
+            pts_world,
+            pts_img_l,
+            pts_img_r,
+            min_points=24):
+        """Pad each frame to the max point count by duplicating existing points.
+
+        Warning:
+            This is only for experiment. Duplicated points will change point weights.
+        """
+        point_counts = [
+            np.asarray(obj_pts).reshape(-1, 3).shape[0]
+            for obj_pts in pts_world
+        ]
+
+        target_points = max(point_counts)
+
+        if target_points < min_points:
+            raise RuntimeError(
+                f"Too few AprilGrid stereo points: target_points={target_points}"
+            )
+
+        print(f"-- AprilGrid duplicate padding target points: {target_points}")
+
+        new_pts_world = []
+        new_pts_img_l = []
+        new_pts_img_r = []
+
+        for frame_idx, (obj_pts, img_l, img_r) in enumerate(
+                zip(pts_world, pts_img_l, pts_img_r)):
+
+            obj_pts = np.asarray(obj_pts, dtype=np.float32).reshape(-1, 3)
+            img_l = np.asarray(img_l, dtype=np.float32).reshape(-1, 2)
+            img_r = np.asarray(img_r, dtype=np.float32).reshape(-1, 2)
+
+            n = obj_pts.shape[0]
+
+            if n == 0:
+                raise RuntimeError(f"Frame {frame_idx + 1} has zero stereo points.")
+
+            if n < target_points:
+                need = target_points - n
+
+                # Repeat from the beginning. This keeps object/img correspondence.
+                np.random.seed(frame_idx)
+                repeat_idx = np.random.choice(
+                    n,
+                    size=need,
+                    replace=True
+                )
+
+                obj_pad = obj_pts[repeat_idx]
+                img_l_pad = img_l[repeat_idx]
+                img_r_pad = img_r[repeat_idx]
+
+                obj_pts = np.vstack([obj_pts, obj_pad])
+                img_l = np.vstack([img_l, img_l_pad])
+                img_r = np.vstack([img_r, img_r_pad])
+
+                print(
+                    f"-- Frame {frame_idx + 1}: "
+                    f"points {n} -> {obj_pts.shape[0]}, "
+                    f"duplicated {need}"
+                )
+            else:
+                print(f"-- Frame {frame_idx + 1}: points {n}, no padding")
+
+            new_pts_world.append(obj_pts.reshape(-1, 3))
+            new_pts_img_l.append(img_l.reshape(-1, 1, 2))
+            new_pts_img_r.append(img_r.reshape(-1, 1, 2))
+
+        return new_pts_world, new_pts_img_l, new_pts_img_r
+
+    def calib(self, dir_l, dir_r, row=11, col=8, block_size=60):
         """计算内外参及畸变"""
         print('-- ====================== Stereo Calib Start ======================')
         if self.path_save is None:
@@ -1103,52 +1684,133 @@ stereo0:
         images_l = sorted(glob.glob(f'{dir_l}/*'))
         images_r = sorted(glob.glob(f'{dir_r}/*'))
 
-        points_per_row, points_per_col = row - 1, col - 1
+        if args.board_type == "chessboard":
+            points_per_row, points_per_col = row, col
+            objpoints = np.zeros((points_per_row * points_per_col, 3), np.float32)
+            objpoints[:, :2] = (np.mgrid[0:points_per_row, 0:points_per_col].T.reshape(-1, 2) * block_size)
 
-        # 此处假设棋盘格所在的平面为世界坐标系中Z=0的平面
-        objpoints = np.zeros((points_per_row * points_per_col, 3), np.float32)  # 棋盘格角点的世界坐标，单位米
-        objpoints[:, :2] = np.mgrid[0:points_per_row, 0:points_per_col].T.reshape(-1, 2) * block_size
+            aprilgrid_detector = None
+            aprilgrid_object_points = None
+        elif args.board_type == "aprilgrid":
+            tags_per_row = row
+            tags_per_col = col
+
+            aprilgrid_detector = Detector(args.dictionary)
+            aprilgrid_object_points = self.build_aprilgrid_object_points(
+                tags_per_row=tags_per_row,
+                tags_per_col=tags_per_col,
+                tag_size=args.tag_size,
+                tag_space=args.tag_space
+            )
+        else:
+            raise NotImplementedError
 
         criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.001)  # 终止条件
 
         pts_world = []  # 角点在世界坐标系下的坐标
         pts_img_l = []  # 左图角点在图像坐标系下的坐标
         pts_img_r = []  # 右图角点在图像坐标系下的坐标
+        valid_images_l = []
+        valid_images_r = []
+        aprilgrid_common_tags_per_frame = []
 
+        assert len(images_l) > 0
         for i in range(len(images_l)):
             print(f'-- {images_l[i]} {images_r[i]}')
             img_l = cv2.imread(images_l[i], cv2.IMREAD_GRAYSCALE)  # show(img_l)
             img_r = cv2.imread(images_r[i], cv2.IMREAD_GRAYSCALE)  # show(img_r)
 
-            # 提取棋盘格角点
-            ret_l, corners_l = cv2.findChessboardCorners(img_l, (points_per_row, points_per_col), None)
-            ret_r, corners_r = cv2.findChessboardCorners(img_r, (points_per_row, points_per_col), None)
+            self.height_l, self.width_l = img_l.shape
+            self.height_r, self.width_r = img_r.shape
 
-            # 亚像素精确化，对粗提取的角点进行精确化，并添加每幅图的对应3D-2D坐标
-            if ret_l and ret_r:
-                pts_world.append(objpoints)
-                cv2.cornerSubPix(img_l, corners_l, (11, 11), (-1, -1), criteria)
-                cv2.cornerSubPix(img_r, corners_r, (11, 11), (-1, -1), criteria)
-                pts_img_l.append(corners_l)
-                pts_img_r.append(corners_r)
+            if args.board_type == "chessboard":
+                ret_l, corners_l = cv2.findChessboardCorners(img_l, (points_per_row, points_per_col), None)
+                ret_r, corners_r = cv2.findChessboardCorners(img_r, (points_per_row, points_per_col), None)
 
-                # 可视化角点
-                img_l_c = cv2.cvtColor(img_l, cv2.COLOR_GRAY2BGR)
-                img_r_c = cv2.cvtColor(img_r, cv2.COLOR_GRAY2BGR)
-                cv2.drawChessboardCorners(img_l_c, (points_per_row, points_per_col), corners_l, ret_l)
-                cv2.drawChessboardCorners(img_r_c, (points_per_row, points_per_col), corners_r, ret_r)
-                img_corners_show = np.concatenate((img_l_c, img_r_c), axis=1)
-                cv2.imwrite(f'{dir_l}/../chessboard/chessboard_{i + 1}.png', img_corners_show)
-                cv2.namedWindow('show corners', 0)
-                cv2.resizeWindow('show corners', 640 * 2, 400)
-                cv2.imshow('show corners', img_corners_show)
-                cv2.waitKey(100)  # 显示100ms
+                if ret_l and ret_r:
+                    pts_world.append(objpoints)
+
+                    cv2.cornerSubPix(img_l, corners_l, (11, 11), (-1, -1), criteria)
+                    cv2.cornerSubPix(img_r, corners_r, (11, 11), (-1, -1), criteria)
+
+                    pts_img_l.append(corners_l)
+                    pts_img_r.append(corners_r)
+                    valid_images_l.append(images_l[i])
+                    valid_images_r.append(images_r[i])
+
+                    img_l_c = cv2.cvtColor(img_l, cv2.COLOR_GRAY2BGR)
+                    img_r_c = cv2.cvtColor(img_r, cv2.COLOR_GRAY2BGR)
+
+                    cv2.drawChessboardCorners(img_l_c, (points_per_row, points_per_col), corners_l, ret_l)
+                    cv2.drawChessboardCorners(img_r_c, (points_per_row, points_per_col), corners_r, ret_r)
+
+                    img_corners_show = np.concatenate((img_l_c, img_r_c), axis=1)
+
+                    show_dir = os.path.join(dir_l, '..', 'chessboard')
+                    os.makedirs(show_dir, exist_ok=True)
+                    cv2.imwrite(os.path.join(show_dir, f'chessboard_{i + 1}.png'), img_corners_show)
+                    cv2.namedWindow('show corners', 0)
+                    cv2.resizeWindow('show corners', 640 * 2, 400)
+                    cv2.imshow('show corners', img_corners_show)
+                    cv2.waitKey(100)  # 显示100ms
+
+            elif args.board_type == "aprilgrid":
+                image_points_l = self.detect_aprilgrid_points(aprilgrid_detector, img_l, aprilgrid_object_points)
+                image_points_r = self.detect_aprilgrid_points(aprilgrid_detector, img_r, aprilgrid_object_points)
+
+                obj_pts, corners_l, corners_r = self.collect_common_aprilgrid_points(
+                    image_points_l,
+                    image_points_r,
+                    aprilgrid_object_points,
+                    min_common_tags=2
+                )
+
+                if obj_pts is not None:
+                    pts_world.append(obj_pts)
+                    pts_img_l.append(corners_l)
+                    pts_img_r.append(corners_r)
+                    valid_images_l.append(images_l[i])
+                    valid_images_r.append(images_r[i])
+
+                    common_tag_ids = sorted(
+                        set(image_points_l.keys()) & set(image_points_r.keys())
+                    )
+                    aprilgrid_common_tags_per_frame.append(common_tag_ids)
+
+                    show_dir = os.path.join(dir_l, '..', 'aprilgrid')
+                    os.makedirs(show_dir, exist_ok=True)
+
+                    vis_path = os.path.join(
+                        show_dir,
+                        f'aprilgrid_{i + 1:03}.png'
+                    )
+
+                    self.debug_aprilgrid_object_points = aprilgrid_object_points
+                    self.draw_aprilgrid_detection(
+                        img_l=img_l,
+                        img_r=img_r,
+                        image_points_l=image_points_l,
+                        image_points_r=image_points_r,
+                        common_tag_ids=common_tag_ids,
+                        save_path=vis_path
+                    )
+
+                    print(
+                        f"-- AprilGrid frame {i + 1}: "
+                        f"left_tags={len(image_points_l)}, "
+                        f"right_tags={len(image_points_r)}, "
+                        f"common_tags={len(common_tag_ids)}, "
+                        f"common_points={obj_pts.shape[0]}, "
+                        f"vis={vis_path}"
+                    )
+            else:
+                raise NotImplementedError
         cv2.destroyAllWindows()
 
-        self.height_l, self.width_l = img_l.shape
-        self.height_r, self.width_r = img_r.shape
-        size = (self.width_l, self.height_l)
+        if len(pts_world) < 5:
+            raise RuntimeError(f"Not enough valid stereo calibration frames: {len(pts_world)}")
 
+        size = (self.width_l, self.height_l)
         if args.model == 'pinhole':
             # 单目标定，得到重投影误差、内参、畸变参、外参Rt
             calib_criteria = None
@@ -1236,13 +1898,55 @@ stereo0:
                                                                                         copy.deepcopy(self.distort_l),
                                                                                         flags=calib_flags,
                                                                                         criteria=calib_criteria)
+            # reproj_err_r, self.intr_r, self.distort_r, R_r, t_r = cv2.fisheye.calibrate(pts_world, pts_img_r, size,
+            #                                                                             None, None, flags=calib_flags,
+            #                                                                             criteria=calib_criteria)
             print(f'-- Left image reprojection error: {reproj_err_l}, Right image reprojection error: {reproj_err_r}')
             stereo_calib_criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 1e-6)
+            # stereo_calib_flags = cv2.fisheye.CALIB_FIX_INTRINSIC | cv2.fisheye.CALIB_CHECK_COND | cv2.fisheye.CALIB_FIX_SKEW
             stereo_calib_flags = cv2.fisheye.CALIB_RECOMPUTE_EXTRINSIC + cv2.fisheye.CALIB_CHECK_COND + cv2.fisheye.CALIB_FIX_SKEW
-            pts_img_l = [np.squeeze(pts)[None, ...] for pts in pts_img_l]
-            pts_img_r = [np.squeeze(pts)[None, ...] for pts in pts_img_r]
+            # pts_img_l = [np.squeeze(pts)[None, ...] for pts in pts_img_l]
+            # pts_img_r = [np.squeeze(pts)[None, ...] for pts in pts_img_r]
+            if args.board_type == "aprilgrid":
+                if args.fish_fill_duplicate_points:
+                    pts_world_stereo, pts_img_l_stereo, pts_img_r_stereo = \
+                        self.rebuild_aprilgrid_points_by_duplicate_padding(
+                            pts_world=pts_world,
+                            pts_img_l=pts_img_l,
+                            pts_img_r=pts_img_r,
+                            min_points=24
+                        )
+                else:
+                    pts_world_stereo, pts_img_l_stereo, pts_img_r_stereo = \
+                        self.rebuild_aprilgrid_points_by_global_common_tags(
+                            pts_world=pts_world,
+                            pts_img_l=pts_img_l,
+                            pts_img_r=pts_img_r,
+                            tags_per_frame=aprilgrid_common_tags_per_frame,
+                            min_common_tags=6
+                        )
+            else:
+                pts_world_stereo = pts_world
+                pts_img_l_stereo = pts_img_l
+                pts_img_r_stereo = pts_img_r
+
+            pts_world_stereo = [
+                np.ascontiguousarray(np.asarray(pts, dtype=np.float64).reshape(1, -1, 3))
+                for pts in pts_world_stereo
+            ]
+
+            pts_img_l_stereo = [
+                np.ascontiguousarray(np.asarray(pts, dtype=np.float64).reshape(1, -1, 2))
+                for pts in pts_img_l_stereo
+            ]
+
+            pts_img_r_stereo = [
+                np.ascontiguousarray(np.asarray(pts, dtype=np.float64).reshape(1, -1, 2))
+                for pts in pts_img_r_stereo
+            ]
             self.reproj_err_stereo, self.intr_l, self.distort_l, self.intr_r, self.distort_r, \
-                self.R, self.t, self.rvecs, self.tvecs = cv2.fisheye.stereoCalibrate(pts_world, pts_img_l, pts_img_r,
+                self.R, self.t, self.rvecs, self.tvecs = cv2.fisheye.stereoCalibrate(pts_world_stereo, pts_img_l_stereo,
+                                                                                     pts_img_r_stereo,
                                                                                      self.intr_l, self.distort_l,
                                                                                      self.intr_r, self.distort_r,
                                                                                      size,
@@ -1257,13 +1961,28 @@ stereo0:
         print('-- right distortion coeffs:', self.distort_r)
         print('-- R:\n', self.R)
         print('-- T:\n', self.t)
-        manual_rms, manual_left, manual_right = self.verify_stereo_reprojection_error(
+        if args.board_type == "aprilgrid" and args.model == 'fish':
+            manual_rms, manual_left, manual_right, _, _ = self.verify_stereo_reprojection_error(
+                pts_world_stereo,
+                pts_img_l_stereo,
+                pts_img_r_stereo
+            )
+        else:
+            manual_rms, manual_left, manual_right, _, _ = self.verify_stereo_reprojection_error(
+                pts_world,
+                pts_img_l,
+                pts_img_r
+            )
+        manual_rms_all, manual_left_all, manual_right_all, mean_left_l2, mean_right_l2 = self.verify_stereo_reprojection_error(
             pts_world,
             pts_img_l,
             pts_img_r
         )
         print(f'-- OpenCV stereo reprojection error: {self.reproj_err_stereo}')
+        print(f'-- Manual left reprojection error : {mean_left_l2:.6f}')
+        print(f'-- Manual right reprojection error: {mean_right_l2:.6f}')
         print(f'-- Manual stereo reprojection error: {manual_rms}')
+        print(f'-- Manual all stereo reprojection error: {manual_rms_all}')
         # ====================== Draw reprojection overlay ======================
         reproj_dir = os.path.join(dir_l, '..', f'reproject_overlay_{args.model}')
         os.makedirs(reproj_dir, exist_ok=True)
@@ -1272,21 +1991,24 @@ stereo0:
             pts_world
         )
         for i in range(len(pts_world)):
-            img_l = cv2.imread(images_l[i], cv2.IMREAD_GRAYSCALE)
-            img_r = cv2.imread(images_r[i], cv2.IMREAD_GRAYSCALE)
+            img_l = cv2.imread(valid_images_l[i], cv2.IMREAD_GRAYSCALE)
+            img_r = cv2.imread(valid_images_r[i], cv2.IMREAD_GRAYSCALE)
+
+            base_l = os.path.splitext(os.path.basename(valid_images_l[i]))[0]
+            base_r = os.path.splitext(os.path.basename(valid_images_r[i]))[0]
 
             self.draw_reproject_overlay(
                 img_l,
                 pts_img_l[i],
                 all_reproj_l[i],
-                os.path.join(reproj_dir, f'{i + 1:03}-left-overlay.png')
+                os.path.join(reproj_dir, f'{i + 1:03}-{base_l}-left-overlay.png')
             )
 
             self.draw_reproject_overlay(
                 img_r,
                 pts_img_r[i],
                 all_reproj_r[i],
-                os.path.join(reproj_dir, f'{i + 1:03}-right-overlay.png')
+                os.path.join(reproj_dir, f'{i + 1:03}-{base_r}-right-overlay.png')
             )
 
         # ====================== Draw all corners distribution ======================
@@ -1301,7 +2023,8 @@ stereo0:
             pts_img_l,
             all_reproj_l,
             os.path.join(reproj_dir, 'corner_distribution_left.png'),
-            title='left camera corner distribution'
+            title='left camera corner distribution',
+            stereo_rms=manual_rms_all
         )
 
         self.draw_all_corners_distribution(
@@ -1309,7 +2032,8 @@ stereo0:
             pts_img_r,
             all_reproj_r,
             os.path.join(reproj_dir, 'corner_distribution_right.png'),
-            title='right camera corner distribution'
+            title='right camera corner distribution',
+            stereo_rms=manual_rms_all
         )
 
         if args.model == 'pinhole':
@@ -1330,16 +2054,33 @@ stereo0:
         else:
             raise NotImplementedError
 
+        bar_ymax = max(
+            float(np.max(per_view_left)),
+            float(np.max(per_view_right)),
+            1.0
+        )
+        bar_ymax = math.ceil(bar_ymax * 10) / 10.0
+
         self.draw_reprojection_error_bar(
             per_view_left,
             os.path.join(reproj_dir, 'reprojection_error_bar_left.png'),
-            title='Left camera RMS reprojection error per image'
+            title='Left camera RMS reprojection error per image',
+            ymax=bar_ymax
         )
 
         self.draw_reprojection_error_bar(
             per_view_right,
             os.path.join(reproj_dir, 'reprojection_error_bar_right.png'),
-            title='Right camera RMS reprojection error per image'
+            title='Right camera RMS reprojection error per image',
+            ymax=bar_ymax
+        )
+
+        self.draw_reprojection_error_lr_compare(
+            per_view_left,
+            per_view_right,
+            os.path.join(reproj_dir, 'reprojection_error_lr_compare.png'),
+            title='Left vs Right RMS reprojection error per image',
+            ymax=bar_ymax
         )
 
         print(f'-- Save corner distribution images: {os.path.abspath(reproj_dir)}')
@@ -1347,12 +2088,21 @@ stereo0:
         pose_dir = os.path.join(dir_l, '..', f'pose_distribution_{args.model}')
         os.makedirs(pose_dir, exist_ok=True)
 
+        if args.board_type == "chessboard":
+            pose_block_size = block_size
+            pose_rows = row
+            pose_cols = col
+        else:
+            pose_block_size = args.tag_size + args.tag_space
+            pose_rows = row
+            pose_cols = col
+
         self.draw_pose_distribution_matlab_style(
             R_l,
             t_l,
-            row,
-            col,
-            block_size,
+            pose_rows,
+            pose_cols,
+            pose_block_size,
             os.path.join(pose_dir, f'left_{args.pose_view}_pose_distribution.png'),
             pose_view=args.pose_view
         )
@@ -1360,9 +2110,9 @@ stereo0:
         self.draw_pose_distribution_matlab_style(
             R_r,
             t_r,
-            row,
-            col,
-            block_size,
+            pose_rows,
+            pose_cols,
+            pose_block_size,
             os.path.join(pose_dir, f'right_{args.pose_view}_pose_distribution.png'),
             pose_view=args.pose_view
         )
@@ -1474,6 +2224,139 @@ stereo0:
             [0, fy, cy],
             [0, 0, 1]
         ])
+
+    def detect_rectified_board_points(self, img_l_gray, img_r_gray):
+        """Detect board points on rectified left/right images."""
+
+        if args.board_type == "chessboard":
+            pattern_size = (args.row, args.col)
+
+            ret_l, corners_l = cv2.findChessboardCorners(img_l_gray, pattern_size, None)
+            ret_r, corners_r = cv2.findChessboardCorners(img_r_gray, pattern_size, None)
+
+            if not (ret_l and ret_r):
+                return None, None
+
+            criteria = (
+                cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER,
+                30,
+                0.001
+            )
+
+            cv2.cornerSubPix(img_l_gray, corners_l, (11, 11), (-1, -1), criteria)
+            cv2.cornerSubPix(img_r_gray, corners_r, (11, 11), (-1, -1), criteria)
+
+            return corners_l.reshape(-1, 2), corners_r.reshape(-1, 2)
+
+        elif args.board_type == "aprilgrid":
+            detector = Detector(args.dictionary)
+
+            tag_object_points = self.build_aprilgrid_object_points(
+                tags_per_row=args.row,
+                tags_per_col=args.col,
+                tag_size=args.tag_size,
+                tag_space=args.tag_space
+            )
+
+            points_l = self.detect_aprilgrid_points(detector, img_l_gray, tag_object_points)
+            points_r = self.detect_aprilgrid_points(detector, img_r_gray, tag_object_points)
+
+            common_tag_ids = sorted(set(points_l.keys()) & set(points_r.keys()))
+
+            if len(common_tag_ids) == 0:
+                return None, None
+
+            corners_l = []
+            corners_r = []
+
+            for tag_id in common_tag_ids:
+                for corner_id in range(4):
+                    corners_l.append(points_l[tag_id][corner_id])
+                    corners_r.append(points_r[tag_id][corner_id])
+
+            return (
+                np.asarray(corners_l, dtype=np.float32).reshape(-1, 2),
+                np.asarray(corners_r, dtype=np.float32).reshape(-1, 2)
+            )
+
+        else:
+            raise NotImplementedError
+
+    def draw_epipolar_alignment_error(
+            self,
+            img_l_rectified,
+            img_r_rectified,
+            points_l,
+            points_r,
+            save_path):
+        """Draw rectified corner correspondences and epipolar alignment error."""
+
+        if len(img_l_rectified.shape) == 2:
+            img_l_vis = cv2.cvtColor(img_l_rectified, cv2.COLOR_GRAY2BGR)
+        else:
+            img_l_vis = img_l_rectified.copy()
+
+        if len(img_r_rectified.shape) == 2:
+            img_r_vis = cv2.cvtColor(img_r_rectified, cv2.COLOR_GRAY2BGR)
+        else:
+            img_r_vis = img_r_rectified.copy()
+
+        h = max(img_l_vis.shape[0], img_r_vis.shape[0])
+        w_l = img_l_vis.shape[1]
+        w_r = img_r_vis.shape[1]
+
+        canvas = np.zeros((h, w_l + w_r, 3), dtype=np.uint8)
+        canvas[:img_l_vis.shape[0], :w_l] = img_l_vis
+        canvas[:img_r_vis.shape[0], w_l:w_l + w_r] = img_r_vis
+
+        points_l = np.asarray(points_l, dtype=np.float32).reshape(-1, 2)
+        points_r = np.asarray(points_r, dtype=np.float32).reshape(-1, 2)
+
+        dy = points_l[:, 1] - points_r[:, 1]
+        abs_dy = np.abs(dy)
+
+        mean_dy = float(np.mean(abs_dy))
+        min_dy = float(np.min(abs_dy))
+        max_dy = float(np.max(abs_dy))
+
+        for p_l, p_r, err in zip(points_l, points_r, abs_dy):
+            x_l = int(round(p_l[0]))
+            y_l = int(round(p_l[1]))
+
+            x_r = int(round(p_r[0])) + w_l
+            y_r = int(round(p_r[1]))
+
+            color = (0, 255, 0)
+            if err > 1.0:
+                color = (0, 0, 255)
+            elif err > 0.5:
+                color = (0, 255, 255)
+
+            cv2.circle(canvas, (x_l, y_l), 4, color, -1)
+            cv2.circle(canvas, (x_r, y_r), 4, color, -1)
+            cv2.line(canvas, (x_l, y_l), (x_r, y_r), color, 1)
+
+        text = (
+            f"Epipolar alignment | "
+            f"mean|dy|={mean_dy:.3f}px, "
+            f"min|dy|={min_dy:.3f}px, "
+            f"max|dy|={max_dy:.3f}px, "
+            f"points={len(abs_dy)}"
+        )
+
+        cv2.putText(
+            canvas,
+            text,
+            (20, 40),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (255, 255, 255),
+            2
+        )
+
+        cv2.imwrite(save_path, canvas)
+
+        return mean_dy, min_dy, max_dy, len(abs_dy)
 
     def load_yaml(self, path_yaml):
         # 读取YAML文件
@@ -1880,13 +2763,14 @@ if __name__ == '__main1__':
     # calib_file_path = r'D:\3_HoBot\3_RDK_X3_X5\14_Stereo\19_132gs_lidar\2025-10-13\new.yaml'
     # calib_file_path = r'eeprom.txt'
     # calib_file_path = r'E:\8_LH_JSJH\calib_opencv_20260106_1088\raw\StereoCalib.ini'
-    calib_file_path = r'D:\3_HoBot\3_RDK_X3_X5\14_Stereo\15_senyun\20260115\senyun_data_20260115\stereo_fish_senyun.yaml'
+    # calib_file_path = r'D:\3_HoBot\3_RDK_X3_X5\14_Stereo\15_senyun\20260115\senyun_data_20260115\stereo_fish_senyun.yaml'
+    calib_file_path = r'E:\24_MJ\20260526\baolong_stereo_calib.yaml'
     # raw_dir = r'D:\3_HoBot\3_RDK_X3_X5\14_Stereo\15_senyun\20250711'
     # calib_file_path = r'D:\VirtualBoxShare\stereo_imu_lidar_calib_20250724\2_stereo_calib\stereo_fish_gz_20250724.yaml'
     print(f'=>=== Load calib json: {calib_file_path}')
     sc = StereoCalib()
-    # sc.load_yaml(calib_file_path)
-    sc.load_yaml_cv(calib_file_path)
+    sc.load_yaml(calib_file_path)
+    # sc.load_yaml_cv(calib_file_path)
     # sc.load_txt_senyun(calib_file_path)
     # sc.load_yaml_yg(calib_file_path)
     # sc.load_json(calib_file_path)
@@ -1901,7 +2785,7 @@ if __name__ == '__main1__':
     # sc.save_yaml(r'D:\3_HoBot\3_RDK_X3_X5\14_Stereo\calib_lh_20240926\Rectification\stereo_8_lh.yaml')
     # sc.save_json(r'D:\3_HoBot\3_RDK_X3_X5\14_Stereo\depth-analyse\230ai-stereo-imgs\stereo_8_custom.json')
 
-    raw_dir = r'D:\3_HoBot\3_RDK_X3_X5\14_Stereo\15_senyun\20260115\senyun_data_20260115\ispout_2064x1552'
+    raw_dir = r'E:\24_MJ\20260526\raw'
     print('=> =================== 2 ====================')
     # for raw_filename in os.listdir(raw_dir):
     #     print('=> =================================')
@@ -1978,6 +2862,7 @@ if __name__ == '__main__':
     # =========== 需要设置的参数 ===========
     print(colormsg(f'=> param:'
                    f'=> raw_dir={args.raw_dir}\n'
+                   f'=> board_type={args.board_type}\n'
                    f'=> row={args.row}\n'
                    f'=> col={args.col}\n'
                    f'=> block_size={args.block_size}\n'
@@ -1985,38 +2870,53 @@ if __name__ == '__main__':
                    f'=> rect_w={args.rect_w}\n'
                    f'=> rect_h={args.rect_h}\n'
                    f'=> model={args.model}\n'
-                   f'=> fov_scale={args.fov_scale}\n'
                    ))
     # =========== 需要设置的参数 ===========
     if os.path.isdir(rf'{args.raw_dir}/../chessboard'):
         shutil.rmtree(rf'{args.raw_dir}/../chessboard')
-    if os.path.isdir(rf'{args.raw_dir}/../left'):
-        shutil.rmtree(rf'{args.raw_dir}/../left')
-    if os.path.isdir(rf'{args.raw_dir}/../right'):
-        shutil.rmtree(rf'{args.raw_dir}/../right')
+    if os.path.isdir(rf'{args.raw_dir}/../aprilgrid'):
+        shutil.rmtree(rf'{args.raw_dir}/../aprilgrid')
+    if os.path.isdir(rf'{args.raw_dir}/../pose_distribution_{args.model}'):
+        shutil.rmtree(rf'{args.raw_dir}/../pose_distribution_{args.model}')
+    if os.path.isdir(rf'{args.raw_dir}/../reproject_distribution_{args.model}'):
+        shutil.rmtree(rf'{args.raw_dir}/../reproject_distribution_{args.model}')
+    if os.path.isdir(rf'{args.raw_dir}/../reproject_overlay_{args.model}'):
+        shutil.rmtree(rf'{args.raw_dir}/../reproject_overlay_{args.model}')
+    # if os.path.isdir(rf'{args.raw_dir}/../left'):
+    #     shutil.rmtree(rf'{args.raw_dir}/../left')
+    # if os.path.isdir(rf'{args.raw_dir}/../right'):
+    #     shutil.rmtree(rf'{args.raw_dir}/../right')
     if os.path.isdir(rf'{args.raw_dir}/../rectify_{args.model}'):
         shutil.rmtree(rf'{args.raw_dir}/../rectify_{args.model}')
-    os.makedirs(rf'{args.raw_dir}/../chessboard', exist_ok=True)
-    for raw_filename in os.listdir(args.raw_dir):
-        print('=> -------------------------------')
-        print(f'=> {raw_filename}')
-        raw_filepath = os.path.join(args.raw_dir, raw_filename)
-        raw_img = cv2.imread(raw_filepath, cv2.IMREAD_GRAYSCALE)
-        height, width = raw_img.shape
-        print(f'=> height: {height}, width: {width}')
-        if args.left_down:
-            right_img = raw_img[:height // 2, :]
-            left_img = raw_img[height // 2:, :]
-            # raise NotImplementedError
-        else:
-            left_img = raw_img[:height // 2, :]
-            right_img = raw_img[height // 2:, :]
-            # left_img = raw_img[544*6:544*7, :]
-            # right_img = raw_img[544*7:544*8, :]
-        os.makedirs(rf'{args.raw_dir}/../left', exist_ok=True)
-        os.makedirs(rf'{args.raw_dir}/../right', exist_ok=True)
-        cv2.imwrite(rf'{args.raw_dir}/../left/left{raw_filename[-8:]}', left_img)
-        cv2.imwrite(rf'{args.raw_dir}/../right/right{raw_filename[-8:]}', right_img)
+    if os.path.isdir(rf'{args.raw_dir}/../epipolar_alignment_{args.model}'):
+        shutil.rmtree(rf'{args.raw_dir}/../epipolar_alignment_{args.model}')
+    if args.board_type == 'chessboard':
+        os.makedirs(rf'{args.raw_dir}/../chessboard', exist_ok=True)
+    elif args.board_type == 'aprilgrid':
+        os.makedirs(rf'{args.raw_dir}/../aprilgrid', exist_ok=True)
+    epipolar_dir = rf'{args.raw_dir}/../epipolar_alignment_{args.model}'
+    os.makedirs(epipolar_dir, exist_ok=True)
+    if os.path.exists(args.raw_dir):
+        for raw_filename in os.listdir(args.raw_dir):
+            print('=> -------------------------------')
+            print(f'=> {raw_filename}')
+            raw_filepath = os.path.join(args.raw_dir, raw_filename)
+            raw_img = cv2.imread(raw_filepath, cv2.IMREAD_GRAYSCALE)
+            height, width = raw_img.shape
+            print(f'=> height: {height}, width: {width}')
+            if args.left_down:
+                right_img = raw_img[:height // 2, :]
+                left_img = raw_img[height // 2:, :]
+                # raise NotImplementedError
+            else:
+                left_img = raw_img[:height // 2, :]
+                right_img = raw_img[height // 2:, :]
+                # left_img = raw_img[544*6:544*7, :]
+                # right_img = raw_img[544*7:544*8, :]
+            os.makedirs(rf'{args.raw_dir}/../left', exist_ok=True)
+            os.makedirs(rf'{args.raw_dir}/../right', exist_ok=True)
+            cv2.imwrite(rf'{args.raw_dir}/../left/left{raw_filename[-8:]}', left_img)
+            cv2.imwrite(rf'{args.raw_dir}/../right/right{raw_filename[-8:]}', right_img)
 
     # 将标定，注意设置左右图像文件夹和标定板行列以及方块大小，这里是12行9列，每个方块100mm
     print('=> =================== 2 ====================')
@@ -2048,18 +2948,73 @@ if __name__ == '__main__':
     #     print('=> =================================')
 
     print('=> =================== 4 ====================')
-    left_img_filepaths = []
-    right_img_filepaths = []
-    for filepath, dirnames, filenames in os.walk(rf'{args.raw_dir}/..'):
-        # for filepath, dirnames, filenames in os.walk(rf'D:\3_HoBot\3_RDK_X3_X5\19_GZ\19700101_003613'):
-        for filename in filenames:
-            tmp_path = (os.path.join(filepath, filename))
-            if 'left' in tmp_path and 'rectify' not in tmp_path and 'distribution' not in tmp_path:
-                left_img_filepaths.append(tmp_path)
-            if 'right' in tmp_path and 'rectify' not in tmp_path and 'distribution' not in tmp_path:
-                right_img_filepaths.append(tmp_path)
+    parent_dir = os.path.abspath(os.path.join(args.raw_dir, ".."))
+    rectify_left_dir = os.path.join(parent_dir, "rectify_left")
+    rectify_right_dir = os.path.join(parent_dir, "rectify_right")
+    raw_left_dir = os.path.join(parent_dir, "left")
+    raw_right_dir = os.path.join(parent_dir, "right")
 
-    assert len(left_img_filepaths) == len(right_img_filepaths)
+    # --------------------------------------------------
+    # Priority:
+    # 1. rectify_left + rectify_right
+    # 2. left + right
+    # --------------------------------------------------
+    if os.path.isdir(rectify_left_dir) and os.path.isdir(rectify_right_dir):
+        left_dir = rectify_left_dir
+        right_dir = rectify_right_dir
+
+        print(f'-- Use rectified image pairs:')
+        print(f'-- left : {left_dir}')
+        print(f'-- right: {right_dir}')
+
+    elif os.path.isdir(raw_left_dir) and os.path.isdir(raw_right_dir):
+        left_dir = raw_left_dir
+        right_dir = raw_right_dir
+
+        print(f'-- Use raw image pairs:')
+        print(f'-- left : {left_dir}')
+        print(f'-- right: {right_dir}')
+
+    else:
+        raise RuntimeError(
+            f'Cannot find image pair directories.\n'
+            f'Tried:\n'
+            f'  {rectify_left_dir}\n'
+            f'  {rectify_right_dir}\n'
+            f'  {raw_left_dir}\n'
+            f'  {raw_right_dir}'
+        )
+
+
+    # --------------------------------------------------
+    # Read image paths
+    # --------------------------------------------------
+    def get_image_list(img_dir):
+        exts = ('.png', '.jpg', '.jpeg', '.bmp', '.tiff')
+
+        paths = [
+            os.path.join(img_dir, f)
+            for f in os.listdir(img_dir)
+            if f.lower().endswith(exts)
+        ]
+
+        paths = sorted(paths)
+
+        return paths
+
+
+    left_img_filepaths = get_image_list(left_dir)
+    right_img_filepaths = get_image_list(right_dir)
+
+    print(f'-- left image count : {len(left_img_filepaths)}')
+    print(f'-- right image count: {len(right_img_filepaths)}')
+
+    assert len(left_img_filepaths) == len(right_img_filepaths), \
+        f'Left/right image count mismatch: {len(left_img_filepaths)} vs {len(right_img_filepaths)}'
+
+    all_epipolar_dy = []
+    used_records = []
+    skipped_records = []
     for i in range(len(left_img_filepaths)):
         filedir, left_filename = os.path.split(left_img_filepaths[i])
         _, right_filename = os.path.split(right_img_filepaths[i])
@@ -2075,11 +3030,134 @@ if __name__ == '__main__':
 
         cv2.imwrite(os.path.join(result_dir, f'{i + 1:>03}-left.png'), img_l_rectified)
         cv2.imwrite(os.path.join(result_dir, f'{i + 1:>03}-right.png'), img_r_rectified)
+
+        if len(img_l_rectified.shape) == 3:
+            img_l_gray_rectified = cv2.cvtColor(img_l_rectified, cv2.COLOR_BGR2GRAY)
+        else:
+            img_l_gray_rectified = img_l_rectified
+
+        if len(img_r_rectified.shape) == 3:
+            img_r_gray_rectified = cv2.cvtColor(img_r_rectified, cv2.COLOR_BGR2GRAY)
+        else:
+            img_r_gray_rectified = img_r_rectified
+
+        points_l_rect, points_r_rect = sc.detect_rectified_board_points(
+            img_l_gray_rectified,
+            img_r_gray_rectified
+        )
+
+        if points_l_rect is not None and points_r_rect is not None:
+            mean_dy, min_dy, max_dy, num_points = sc.draw_epipolar_alignment_error(
+                img_l_rectified,
+                img_r_rectified,
+                points_l_rect,
+                points_r_rect,
+                os.path.join(epipolar_dir, f'{i + 1:>06}-epipolar.png')
+            )
+            dy = np.abs(points_l_rect[:, 1] - points_r_rect[:, 1])
+            all_epipolar_dy.extend(dy.tolist())
+            used_records.append({
+                "idx": i + 1,
+                "left": left_img_filepaths[i],
+                "right": right_img_filepaths[i],
+                "mean_dy": float(mean_dy),
+                "min_dy": float(min_dy),
+                "max_dy": float(max_dy),
+                "num_points": int(num_points),
+            })
+
+            print(
+                f"-- Rectified epipolar {i + 1:06}: "
+                f"mean|dy|={mean_dy:.3f}px, "
+                f"min|dy|={min_dy:.3f}px, "
+                f"max|dy|={max_dy:.3f}px, "
+                f"points={num_points}"
+            )
+        else:
+            print(f"-- Rectified epipolar {i + 1:06}: board not detected, skip.")
+            skipped_records.append({
+                "idx": i + 1,
+                "left": left_img_filepaths[i],
+                "right": right_img_filepaths[i],
+                "reason": "board_not_detected",
+            })
+
         img_l_rectified = np.where(img_l_rectified == (0, 0, 0), (0, 0, 255), img_l_rectified)
         img_r_rectified = np.where(img_r_rectified == (0, 0, 0), (0, 0, 255), img_r_rectified)
         cv2.imwrite(os.path.join(result_dir, f'{i + 1:>03}-visual-left.png'), img_l_rectified)
         cv2.imwrite(os.path.join(result_dir, f'{i + 1:>03}-visual-right.png'), img_r_rectified)
         # break
+
+    summary_txt = os.path.join(epipolar_dir,"epipolar_alignment_summary.txt")
+    with open(summary_txt, "w", encoding="utf-8") as f:
+        if len(all_epipolar_dy) > 0:
+            all_epipolar_dy = np.asarray(all_epipolar_dy, dtype=np.float64)
+
+            global_mean_dy = float(np.mean(all_epipolar_dy))
+            global_median_dy = float(np.median(all_epipolar_dy))
+            global_max_dy = float(np.max(all_epipolar_dy))
+
+            summary_lines = [
+                "-- ================= Epipolar Alignment Summary =================",
+                f"-- rectify img [width, height]: [{img_l_rectified.shape[1]}, {img_l_rectified.shape[0]}]",
+                f"-- Global mean |Δy|   : {global_mean_dy:.6f} px",
+                f"-- Global median |Δy| : {global_median_dy:.6f} px",
+                f"-- Global max |Δy|    : {global_max_dy:.6f} px",
+                f"-- Used image pairs   : {len(used_records)}",
+                f"-- Skipped image pairs: {len(skipped_records)}",
+                ""
+            ]
+
+            for line in summary_lines:
+                print(line)
+                f.write(line + "\n")
+
+            # --------------------------------------------------
+            # Used image pairs
+            # --------------------------------------------------
+            f.write(
+                "-- ================= Used Image Pairs =================\n"
+            )
+
+            for item in used_records:
+                line = (
+                    f"[USED] idx={item['idx']:03d} "
+                    f"mean|dy|={item['mean_dy']:.6f}px "
+                    f"min|dy|={item['min_dy']:.6f}px "
+                    f"max|dy|={item['max_dy']:.6f}px "
+                    f"points={item['num_points']}\n"
+                    f"       left : {item['left']}\n"
+                    f"       right: {item['right']}"
+                )
+
+                # print(line)
+                f.write(line + "\n")
+
+            f.write("\n")
+
+            # --------------------------------------------------
+            # Skipped image pairs
+            # --------------------------------------------------
+            f.write(
+                "-- ================= Skipped Image Pairs =================\n"
+            )
+
+            for item in skipped_records:
+                line = (
+                    f"[SKIP] idx={item['idx']:03d} "
+                    f"reason={item['reason']}\n"
+                    f"       left : {item['left']}\n"
+                    f"       right: {item['right']}"
+                )
+
+                # print(line)
+                f.write(line + "\n")
+        else:
+            msg = "-- No valid epipolar alignment image pairs."
+            print(msg)
+            f.write(msg + "\n")
+    print("")
+    print(f"-- Save epipolar summary: {os.path.abspath(summary_txt)}")
 
     print('=================================================================================')
     if sc.reproj_err_stereo < 0.5:
