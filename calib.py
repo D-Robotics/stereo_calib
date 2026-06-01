@@ -44,8 +44,8 @@ parser.add_argument("--col", type=int, default=11, help="chessboard: inner corne
 parser.add_argument("--block_size", type=int, default=60, help='chessboard block size')
 parser.add_argument("--left_down", action="store_true",
                     help='left up right down left_down=False; left down right up left_down=True')
-parser.add_argument("--tag_size", type=int, default=70, help="aprilgrid tag size")
-parser.add_argument("--tag_space", type=int, default=21, help="aprilgrid tag spacing, same unit as tag_size")
+parser.add_argument("--tag_size", type=float, default=70, help="aprilgrid tag size")
+parser.add_argument("--tag_space", type=float, default=21, help="aprilgrid tag spacing, same unit as tag_size")
 parser.add_argument("--dictionary", type=str, default="t36h11", help="aprilgrid dictionary, e.g. t36h11 or t36h11b1")
 parser.add_argument("--rect_w", type=int, default=-1, help='rectify image width')
 parser.add_argument("--rect_h", type=int, default=-1, help='rectify image height')
@@ -59,10 +59,18 @@ args = parser.parse_args()
 # args.raw_dir = r'D:\3_HoBot\3_RDK_X3_X5\14_Stereo\data\SRHB8A261800212R\sy_ISP\select\raw'
 # args.raw_dir = r'D:\3_HoBot\3_RDK_X3_X5\14_Stereo\data\calib_husq_#20_all\calib_husq_#20_multiangle\raw'
 # args.raw_dir = r'D:\3_HoBot\3_RDK_X3_X5\14_Stereo\data\calib_gmsl_gy\raw'
+# args.raw_dir = r'D:\3_HoBot\3_RDK_X3_X5\14_Stereo\data\calib_mj\raw'
+# args.raw_dir = r'E:\19_GZ\20260528\sy-09_camera_intrinsic\sy-09\stereo_ts\cam_combine\select'
+# args.raw_dir = r'E:\19_GZ\2026-05-29\ir_calib\1970-01-01-08.18.12\image'
+# args.raw_dir = r'E:\24_MJ\test_mj_20260528\raw'
 # args.board_type = r'aprilgrid'
 # args.model = 'pinhole'
 # args.row = 11
 # args.col = 8
+# args.row = 6
+# args.col = 6
+# args.tag_size = 55
+# args.tag_space = 16.5
 
 
 class StereoCalib:
@@ -78,6 +86,9 @@ class StereoCalib:
         self.reproj_err_stereo = None
         self.debug_aprilgrid_object_points = None
         self.fov_scale = None
+        self.HFOV = None
+        self.VFOV = None
+        self.DFOV = None
 
         # 校正后的参数，可用于视差转深度
         self.Focal = self.B = self.cx = self.cy = self.doffs = None
@@ -109,6 +120,9 @@ class StereoCalib:
                     'Origin Size': f'[{self.width_l}, {self.height_l}]',
                     'Calib Size': f'[{args.rect_w}, {args.rect_h}]',
                     'Model': args.model,
+                    'Horizontal FOV': self.HFOV,
+                    'Vertical FOV': self.VFOV,
+                    'Diagonal FOV': self.DFOV
                 },
                 'Left': {
                     'Width': self.width_l,
@@ -294,15 +308,15 @@ stereo0:
         else:
             new_size = size
         # 计算水平和垂直视场角
-        HFOV = 2 * math.degrees(math.atan(new_size[0] / (2 * self.Focal)))
-        VFOV = 2 * math.degrees(math.atan(new_size[1] / (2 * self.Focal)))
+        self.HFOV = 2 * math.degrees(math.atan(new_size[0] / (2 * self.Focal)))
+        self.VFOV = 2 * math.degrees(math.atan(new_size[1] / (2 * self.Focal)))
         # 对角线视场角
         diag = math.sqrt(new_size[0] ** 2 + new_size[1] ** 2)
-        DFOV = 2 * math.degrees(math.atan(diag / (2 * ((self.Focal + self.Focal) / 2))))
+        self.DFOV = 2 * math.degrees(math.atan(diag / (2 * ((self.Focal + self.Focal) / 2))))
         print(f'-- size (w, h): ({new_size[0]}, {new_size[1]})')
-        print(f'-- Horizontal FOV: {HFOV:.2f}°')
-        print(f'-- Vertical FOV:   {VFOV:.2f}°')
-        print(f'-- Diagonal FOV:   {DFOV:.2f}°')
+        print(f'-- Horizontal FOV: {self.HFOV:.2f}°')
+        print(f'-- Vertical FOV:   {self.VFOV:.2f}°')
+        print(f'-- Diagonal FOV:   {self.DFOV:.2f}°')
 
     def has_black_border_after_rectify(self, map1, map2, image_size):
         """Check whether rectified image has invalid black border."""
@@ -415,6 +429,547 @@ stereo0:
         else:
             raise NotImplementedError
 
+    def compute_rectified_3d_points(self, pts_l, pts_r, eps=1e-6):
+        """Compute 3D points from rectified stereo correspondences."""
+        pts_l = np.asarray(pts_l, dtype=np.float64).reshape(-1, 2)
+        pts_r = np.asarray(pts_r, dtype=np.float64).reshape(-1, 2)
+
+        pts3d = []
+
+        for (ul, vl), (ur, vr) in zip(pts_l, pts_r):
+            disp = float(ul - ur + self.doffs)
+
+            if abs(disp) < eps:
+                pts3d.append([np.nan, np.nan, np.nan])
+                continue
+
+            z = self.Focal * self.B / disp
+            x = (ul - self.cx) * z / self.Focal
+            y = (vl - self.cy) * z / self.Focal
+
+            pts3d.append([x, y, z])
+
+        return np.asarray(pts3d, dtype=np.float64)
+
+    def distance_stats(self, values, target_size):
+        """Compute distance error statistics."""
+        values = np.asarray(values, dtype=np.float64)
+        values = values[~np.isnan(values)]
+
+        if values.size == 0:
+            return None
+
+        err = values - target_size
+        abs_err = np.abs(err)
+        ratio = abs_err / target_size * 100.0
+
+        return {
+            "count": int(values.size),
+            "mean": float(np.mean(values)),
+            "min": float(np.min(values)),
+            "max": float(np.max(values)),
+            "mean_abs_err": float(np.mean(abs_err)),
+            "max_abs_err": float(np.max(abs_err)),
+            "mean_abs_err_ratio": float(np.mean(ratio)),
+            "max_abs_err_ratio": float(np.max(ratio)),
+        }
+
+    def verify_rectified_chessboard_size(
+            self,
+            img_l_rectified,
+            img_r_rectified,
+            save_path,
+            frame_idx,
+            error_ratio_threshold=3.0):
+        """Verify chessboard square size after rectification."""
+
+        img_l_gray = cv2.cvtColor(img_l_rectified, cv2.COLOR_BGR2GRAY) \
+            if len(img_l_rectified.shape) == 3 else img_l_rectified
+        img_r_gray = cv2.cvtColor(img_r_rectified, cv2.COLOR_BGR2GRAY) \
+            if len(img_r_rectified.shape) == 3 else img_r_rectified
+
+        pattern_size = (args.row, args.col)
+
+        ret_l, corners_l = cv2.findChessboardCorners(
+            img_l_gray,
+            pattern_size,
+            cv2.CALIB_CB_ADAPTIVE_THRESH + cv2.CALIB_CB_NORMALIZE_IMAGE
+        )
+        ret_r, corners_r = cv2.findChessboardCorners(
+            img_r_gray,
+            pattern_size,
+            cv2.CALIB_CB_ADAPTIVE_THRESH + cv2.CALIB_CB_NORMALIZE_IMAGE
+        )
+
+        if not ret_l or not ret_r:
+            return None
+
+        criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.001)
+        cv2.cornerSubPix(img_l_gray, corners_l, (11, 11), (-1, -1), criteria)
+        cv2.cornerSubPix(img_r_gray, corners_r, (11, 11), (-1, -1), criteria)
+
+        pts_l = corners_l.reshape(-1, 2)
+        pts_r = corners_r.reshape(-1, 2)
+        pts3d = self.compute_rectified_3d_points(pts_l, pts_r)
+
+        horizontal_dist = []
+        vertical_dist = []
+
+        vis = img_l_rectified.copy()
+        if len(vis.shape) == 2:
+            vis = cv2.cvtColor(vis, cv2.COLOR_GRAY2BGR)
+
+        for r in range(args.col):
+            for c in range(args.row):
+                idx = r * args.row + c
+
+                if c < args.row - 1:
+                    idx2 = idx + 1
+                    dist = np.linalg.norm(pts3d[idx] - pts3d[idx2])
+                    horizontal_dist.append(dist)
+
+                    p1 = pts_l[idx]
+                    p2 = pts_l[idx2]
+                    mid = ((p1 + p2) * 0.5).astype(int)
+                    err_ratio = abs(dist - args.block_size) / args.block_size * 100.0
+                    color = (0, 0, 255) if err_ratio > error_ratio_threshold else (0, 255, 0)
+                    cv2.putText(vis, f"{dist:.1f}", tuple(mid), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
+
+                if r < args.col - 1:
+                    idx2 = idx + args.row
+                    dist = np.linalg.norm(pts3d[idx] - pts3d[idx2])
+                    vertical_dist.append(dist)
+
+                    p1 = pts_l[idx]
+                    p2 = pts_l[idx2]
+                    mid = ((p1 + p2) * 0.5).astype(int)
+                    err_ratio = abs(dist - args.block_size) / args.block_size * 100.0
+                    color = (0, 0, 255) if err_ratio > error_ratio_threshold else (255, 0, 0)
+                    cv2.putText(vis, f"{dist:.1f}", tuple(mid), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
+
+        h_stats = self.distance_stats(horizontal_dist, args.block_size)
+        v_stats = self.distance_stats(vertical_dist, args.block_size)
+
+        cv2.putText(
+            vis,
+            f"Chessboard size check, target={args.block_size:.1f}, frame={frame_idx}",
+            (20, 35),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (255, 255, 255),
+            2
+        )
+
+        cv2.imwrite(save_path, vis)
+
+        return {
+            "frame": frame_idx,
+            "type": "chessboard",
+            "target_size": float(args.block_size),
+            "horizontal": h_stats,
+            "vertical": v_stats,
+        }
+
+    # def verify_rectified_aprilgrid_size(
+    #         self,
+    #         img_l_rectified,
+    #         img_r_rectified,
+    #         save_path,
+    #         frame_idx,
+    #         error_ratio_threshold=3.0):
+    #     """Verify each AprilTag side length after rectification."""
+    #
+    #     img_l_gray = cv2.cvtColor(img_l_rectified, cv2.COLOR_BGR2GRAY) \
+    #         if len(img_l_rectified.shape) == 3 else img_l_rectified
+    #     img_r_gray = cv2.cvtColor(img_r_rectified, cv2.COLOR_BGR2GRAY) \
+    #         if len(img_r_rectified.shape) == 3 else img_r_rectified
+    #
+    #     detector = Detector(args.dictionary)
+    #
+    #     tag_object_points = self.build_aprilgrid_object_points(
+    #         tags_per_row=args.row,
+    #         tags_per_col=args.col,
+    #         tag_size=args.tag_size,
+    #         tag_space=args.tag_space
+    #     )
+    #
+    #     image_points_l = self.detect_aprilgrid_points(detector, img_l_gray, tag_object_points)
+    #     image_points_r = self.detect_aprilgrid_points(detector, img_r_gray, tag_object_points)
+    #
+    #     common_tag_ids = sorted(set(image_points_l.keys()) & set(image_points_r.keys()))
+    #
+    #     if len(common_tag_ids) == 0:
+    #         return None
+    #
+    #     vis = img_l_rectified.copy()
+    #     if len(vis.shape) == 2:
+    #         vis = cv2.cvtColor(vis, cv2.COLOR_GRAY2BGR)
+    #
+    #     tag_records = []
+    #     all_edges = []
+    #
+    #     for tag_id in common_tag_ids:
+    #         pts_l = np.asarray(image_points_l[tag_id], dtype=np.float64).reshape(4, 2)
+    #         pts_r = np.asarray(image_points_r[tag_id], dtype=np.float64).reshape(4, 2)
+    #
+    #         pts3d = self.compute_rectified_3d_points(pts_l, pts_r)
+    #
+    #         edge_pairs = [
+    #             (0, 1),
+    #             (1, 2),
+    #             (2, 3),
+    #             (3, 0),
+    #         ]
+    #
+    #         edge_lengths = []
+    #
+    #         for a, b in edge_pairs:
+    #             dist = np.linalg.norm(pts3d[a] - pts3d[b])
+    #             edge_lengths.append(dist)
+    #             all_edges.append(dist)
+    #
+    #             p1 = pts_l[a]
+    #             p2 = pts_l[b]
+    #             mid = ((p1 + p2) * 0.5).astype(int)
+    #
+    #             err_ratio = abs(dist - args.tag_size) / args.tag_size * 100.0
+    #             color = (0, 0, 255) if err_ratio > error_ratio_threshold else (0, 255, 0)
+    #
+    #             cv2.line(vis, tuple(p1.astype(int)), tuple(p2.astype(int)), color, 2)
+    #             cv2.putText(vis, f"{dist:.1f}", tuple(mid), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
+    #
+    #         center = np.mean(pts_l, axis=0).astype(int)
+    #         # cv2.putText(vis, f"id:{tag_id}", tuple(center), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 0), 2)
+    #
+    #         tag_records.append({
+    #             "tag_id": int(tag_id),
+    #             "mean_edge": float(np.nanmean(edge_lengths)),
+    #             "min_edge": float(np.nanmin(edge_lengths)),
+    #             "max_edge": float(np.nanmax(edge_lengths)),
+    #             "edges": [float(x) for x in edge_lengths],
+    #         })
+    #
+    #     stats = self.distance_stats(all_edges, args.tag_size)
+    #
+    #     cv2.putText(
+    #         vis,
+    #         f"AprilGrid tag size check, target={args.tag_size:.1f}, frame={frame_idx}, tags={len(common_tag_ids)}",
+    #         (20, 35),
+    #         cv2.FONT_HERSHEY_SIMPLEX,
+    #         0.8,
+    #         (255, 255, 255),
+    #         2
+    #     )
+    #
+    #     cv2.imwrite(save_path, vis)
+    #
+    #     return {
+    #         "frame": frame_idx,
+    #         "type": "aprilgrid",
+    #         "target_size": float(args.tag_size),
+    #         "stats": stats,
+    #         "tags": tag_records,
+    #     }
+
+    def verify_rectified_aprilgrid_size(
+            self,
+            img_l_rectified,
+            img_r_rectified,
+            save_path,
+            frame_idx,
+            error_ratio_threshold=3.0):
+        """Verify AprilGrid tag size and tag spacing after rectification."""
+
+        img_l_gray = cv2.cvtColor(img_l_rectified, cv2.COLOR_BGR2GRAY) \
+            if len(img_l_rectified.shape) == 3 else img_l_rectified
+        img_r_gray = cv2.cvtColor(img_r_rectified, cv2.COLOR_BGR2GRAY) \
+            if len(img_r_rectified.shape) == 3 else img_r_rectified
+
+        detector = Detector(args.dictionary)
+
+        tag_object_points = self.build_aprilgrid_object_points(
+            tags_per_row=args.row,
+            tags_per_col=args.col,
+            tag_size=args.tag_size,
+            tag_space=args.tag_space
+        )
+
+        image_points_l = self.detect_aprilgrid_points(
+            detector,
+            img_l_gray,
+            tag_object_points
+        )
+        image_points_r = self.detect_aprilgrid_points(
+            detector,
+            img_r_gray,
+            tag_object_points
+        )
+
+        common_tag_ids = sorted(
+            set(image_points_l.keys()) & set(image_points_r.keys())
+        )
+
+        if len(common_tag_ids) == 0:
+            return None
+
+        vis = img_l_rectified.copy()
+        if len(vis.shape) == 2:
+            vis = cv2.cvtColor(vis, cv2.COLOR_GRAY2BGR)
+
+        target_tag_size = float(args.tag_size)
+        target_tag_space = float(args.tag_space)
+        target_tag_pitch = target_tag_size + target_tag_space
+
+        tag_records = []
+        all_tag_edges = []
+        all_tag_pitch = []
+
+        tag_centers_3d = {}
+        tag_centers_2d = {}
+
+        # ------------------------------------------------------------
+        # 1. Check each tag edge length.
+        # ------------------------------------------------------------
+        for tag_id in common_tag_ids:
+            pts_l = np.asarray(
+                image_points_l[tag_id],
+                dtype=np.float64
+            ).reshape(4, 2)
+
+            pts_r = np.asarray(
+                image_points_r[tag_id],
+                dtype=np.float64
+            ).reshape(4, 2)
+
+            pts3d = self.compute_rectified_3d_points(pts_l, pts_r)
+
+            center_3d = np.nanmean(pts3d, axis=0)
+            center_2d = np.mean(pts_l, axis=0)
+
+            tag_centers_3d[tag_id] = center_3d
+            tag_centers_2d[tag_id] = center_2d
+
+            edge_pairs = [
+                (0, 1),  # bottom edge
+                (1, 2),  # right edge
+                (2, 3),  # top edge
+                (3, 0),  # left edge
+            ]
+
+            edge_names = [
+                "bottom",
+                "right",
+                "top",
+                "left",
+            ]
+
+            edge_lengths = []
+
+            for edge_name, (a, b) in zip(edge_names, edge_pairs):
+                if np.isnan(pts3d[a]).any() or np.isnan(pts3d[b]).any():
+                    dist = np.nan
+                else:
+                    dist = float(np.linalg.norm(pts3d[a] - pts3d[b]))
+
+                edge_lengths.append(dist)
+                all_tag_edges.append(dist)
+
+                p1 = pts_l[a]
+                p2 = pts_l[b]
+                mid = ((p1 + p2) * 0.5).astype(int)
+
+                err_ratio = abs(dist - target_tag_size) / target_tag_size * 100.0 \
+                    if not np.isnan(dist) else 999.0
+
+                color = (0, 0, 255) if err_ratio > error_ratio_threshold else (0, 255, 0)
+
+                cv2.line(
+                    vis,
+                    tuple(p1.astype(int)),
+                    tuple(p2.astype(int)),
+                    color,
+                    2
+                )
+
+                cv2.putText(
+                    vis,
+                    f"{dist:.1f}",
+                    tuple(mid),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.45,
+                    color,
+                    1
+                )
+
+            center = center_2d.astype(int)
+            # cv2.putText(
+            #     vis,
+            #     f"id:{tag_id}",
+            #     tuple(center),
+            #     cv2.FONT_HERSHEY_SIMPLEX,
+            #     0.55,
+            #     (255, 255, 0),
+            #     2
+            # )
+
+            tag_records.append({
+                "tag_id": int(tag_id),
+                "target_tag_size": target_tag_size,
+                "mean_edge": float(np.nanmean(edge_lengths)),
+                "min_edge": float(np.nanmin(edge_lengths)),
+                "max_edge": float(np.nanmax(edge_lengths)),
+                "bottom_edge": float(edge_lengths[0]),
+                "right_edge": float(edge_lengths[1]),
+                "top_edge": float(edge_lengths[2]),
+                "left_edge": float(edge_lengths[3]),
+            })
+
+        # ------------------------------------------------------------
+        # 2. Check adjacent tag pitch.
+        #    pitch = tag_size + tag_space.
+        # ------------------------------------------------------------
+        pitch_records = []
+
+        for tag_id in common_tag_ids:
+            tag_row = tag_id // args.row
+            tag_col = tag_id % args.row
+
+            neighbor_items = [
+                ("right", tag_row, tag_col + 1),
+                ("down", tag_row + 1, tag_col),
+            ]
+
+            for direction, nr, nc in neighbor_items:
+                if nr >= args.col or nc >= args.row:
+                    continue
+
+                neighbor_id = nr * args.row + nc
+
+                if neighbor_id not in tag_centers_3d:
+                    continue
+
+                p1_3d = tag_centers_3d[tag_id]
+                p2_3d = tag_centers_3d[neighbor_id]
+
+                if np.isnan(p1_3d).any() or np.isnan(p2_3d).any():
+                    pitch_dist = np.nan
+                else:
+                    pitch_dist = float(np.linalg.norm(p1_3d - p2_3d))
+
+                all_tag_pitch.append(pitch_dist)
+
+                p1_2d = tag_centers_2d[tag_id]
+                p2_2d = tag_centers_2d[neighbor_id]
+                mid = ((p1_2d + p2_2d) * 0.5).astype(int)
+
+                err_ratio = abs(pitch_dist - target_tag_pitch) / target_tag_pitch * 100.0 \
+                    if not np.isnan(pitch_dist) else 999.0
+
+                color = (0, 0, 255) if err_ratio > error_ratio_threshold else (255, 255, 0)
+
+                cv2.line(
+                    vis,
+                    tuple(p1_2d.astype(int)),
+                    tuple(p2_2d.astype(int)),
+                    color,
+                    1
+                )
+
+                cv2.putText(
+                    vis,
+                    f"P:{pitch_dist:.1f}",
+                    tuple(mid),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.45,
+                    color,
+                    1
+                )
+
+                pitch_records.append({
+                    "tag_id": int(tag_id),
+                    "neighbor_id": int(neighbor_id),
+                    "direction": direction,
+                    "target_tag_pitch": target_tag_pitch,
+                    "measured_pitch": float(pitch_dist),
+                    "pitch_error": float(pitch_dist - target_tag_pitch),
+                    "pitch_error_ratio": float(err_ratio),
+                })
+
+        tag_size_stats = self.distance_stats(
+            all_tag_edges,
+            target_tag_size
+        )
+
+        tag_pitch_stats = self.distance_stats(
+            all_tag_pitch,
+            target_tag_pitch
+        )
+
+        cv2.putText(
+            vis,
+            f"AprilGrid size check | tag={target_tag_size:.1f}, space={target_tag_space:.1f}, pitch={target_tag_pitch:.1f}",
+            (20, 35),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.75,
+            (255, 255, 255),
+            2
+        )
+
+        cv2.putText(
+            vis,
+            f"frame={frame_idx}, common_tags={len(common_tag_ids)}, red=bad>{error_ratio_threshold:.1f}%",
+            (20, 70),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.65,
+            (255, 255, 255),
+            2
+        )
+
+        cv2.imwrite(save_path, vis)
+
+        return {
+            "frame": int(frame_idx),
+            "type": "aprilgrid",
+
+            "target_tag_size": target_tag_size,
+            "target_tag_space": target_tag_space,
+            "target_tag_pitch": target_tag_pitch,
+
+            "common_tag_count": int(len(common_tag_ids)),
+            "tag_size_stats": tag_size_stats,
+            "tag_pitch_stats": tag_pitch_stats,
+
+            "tags": tag_records,
+            "tag_pitch_records": pitch_records,
+        }
+
+    def verify_rectified_board_size(
+            self,
+            img_l_rectified,
+            img_r_rectified,
+            save_path,
+            frame_idx,
+            error_ratio_threshold=3.0):
+        """Verify board physical size after rectification."""
+        if args.board_type == "chessboard":
+            return self.verify_rectified_chessboard_size(
+                img_l_rectified,
+                img_r_rectified,
+                save_path,
+                frame_idx,
+                error_ratio_threshold
+            )
+
+        if args.board_type == "aprilgrid":
+            return self.verify_rectified_aprilgrid_size(
+                img_l_rectified,
+                img_r_rectified,
+                save_path,
+                frame_idx,
+                error_ratio_threshold
+            )
+
+        return None
     def rectify_img(self, img_l, img_r):
         if self.map1_l is None:
             self.calc_map()
@@ -2890,12 +3445,16 @@ if __name__ == '__main__':
         shutil.rmtree(rf'{args.raw_dir}/../rectify_{args.model}')
     if os.path.isdir(rf'{args.raw_dir}/../epipolar_alignment_{args.model}'):
         shutil.rmtree(rf'{args.raw_dir}/../epipolar_alignment_{args.model}')
+    if os.path.isdir(rf'{args.raw_dir}/../rectified_size_check_{args.model}'):
+        shutil.rmtree(rf'{args.raw_dir}/../rectified_size_check_{args.model}')
     if args.board_type == 'chessboard':
         os.makedirs(rf'{args.raw_dir}/../chessboard', exist_ok=True)
     elif args.board_type == 'aprilgrid':
         os.makedirs(rf'{args.raw_dir}/../aprilgrid', exist_ok=True)
     epipolar_dir = rf'{args.raw_dir}/../epipolar_alignment_{args.model}'
     os.makedirs(epipolar_dir, exist_ok=True)
+    size_check_dir = rf'{args.raw_dir}/../rectified_size_check_{args.model}'
+    os.makedirs(size_check_dir, exist_ok=True)
     if os.path.exists(args.raw_dir):
         for raw_filename in os.listdir(args.raw_dir):
             print('=> -------------------------------')
@@ -3030,6 +3589,18 @@ if __name__ == '__main__':
 
         cv2.imwrite(os.path.join(result_dir, f'{i + 1:>03}-left.png'), img_l_rectified)
         cv2.imwrite(os.path.join(result_dir, f'{i + 1:>03}-right.png'), img_r_rectified)
+
+        size_check_record = sc.verify_rectified_board_size(
+            img_l_rectified,
+            img_r_rectified,
+            os.path.join(size_check_dir, f"{i + 1:06}-size-check.png"),
+            frame_idx=i + 1,
+            error_ratio_threshold=3.0
+        )
+        if size_check_record is not None:
+            print(f"-- Rectified size check {i + 1:06}: {size_check_record}")
+        else:
+            print(f"-- Rectified size check {i + 1:06}: board not detected, skip.")
 
         if len(img_l_rectified.shape) == 3:
             img_l_gray_rectified = cv2.cvtColor(img_l_rectified, cv2.COLOR_BGR2GRAY)
