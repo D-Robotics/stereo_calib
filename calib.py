@@ -49,7 +49,7 @@ parser.add_argument("--tag_space", type=float, default=21, help="aprilgrid tag s
 parser.add_argument("--dictionary", type=str, default="t36h11", help="aprilgrid dictionary, e.g. t36h11 or t36h11b1")
 parser.add_argument("--rect_w", type=int, default=-1, help='rectify image width')
 parser.add_argument("--rect_h", type=int, default=-1, help='rectify image height')
-parser.add_argument("--model", type=str, default='pinhole', help='opt [pinhole, fish]')
+parser.add_argument("--model", type=str, default='pinhole', help='opt [pinhole, fish, mei]')
 parser.add_argument("--pose_view", type=str, default="camera", choices=["camera", "board"],
                     help="camera: draw camera poses in board frame; board: draw board poses in camera frame")
 parser.add_argument("--fish_fill_duplicate_points", action="store_true",
@@ -62,9 +62,15 @@ args = parser.parse_args()
 # args.raw_dir = r'D:\3_HoBot\3_RDK_X3_X5\14_Stereo\data\calib_mj\raw'
 # args.raw_dir = r'E:\19_GZ\20260528\sy-09_camera_intrinsic\sy-09\stereo_ts\cam_combine\select'
 # args.raw_dir = r'E:\19_GZ\2026-05-29\ir_calib\1970-01-01-08.18.12\image'
-# args.raw_dir = r'E:\24_MJ\test_mj_20260528\raw'
+# args.raw_dir = r'E:\24_MJ\test_mj_20260528\2026-06-01\1'
+# args.raw_dir = r'D:\3_HoBot\3_RDK_X3_X5\14_Stereo\data\calib_ys\raw'
+# args.raw_dir = r'D:\3_HoBot\3_RDK_X3_X5\14_Stereo\data\SRHB8A261800212R\sy_ISP\RgbCalibPicture\raw'
 # args.board_type = r'aprilgrid'
 # args.model = 'pinhole'
+# args.model = 'mei'
+
+
+# args.left_down = True
 # args.row = 11
 # args.col = 8
 # args.row = 6
@@ -99,6 +105,14 @@ class StereoCalib:
 
         self.res_calib = None
         self.path_save = None
+
+        # Mei parameters
+        self.xi_l = None
+        self.xi_r = None
+        self.Knew_l = None
+        self.Knew_r = None
+        self.R1 = None
+        self.R2 = None
 
     def save_json(self, path_save=None):
         if path_save is None:
@@ -209,6 +223,51 @@ class StereoCalib:
                 'Rotate': self.R.squeeze().tolist(),
                 'Trans': self.t.squeeze().tolist(),
             }
+        elif args.model == 'mei':
+            self.res_calib = {
+                'Stereo': {
+                    'F': self.Focal,
+                    'B': self.B,
+                    'Cx': self.cx,
+                    'Cy': self.cy,
+                    'Doffs': self.doffs,
+                    'Reprojection Error': self.reproj_err_stereo,
+                    'Depth': 'Depth = F * B / (Disparity + Doffs)',
+                    'Origin Size': f'[{self.width_l}, {self.height_l}]',
+                    'Calib Size': f'[{args.rect_w}, {args.rect_h}]',
+                    'Model': args.model,
+                    'Rectify Model': 'RECTIFY_PERSPECTIVE',
+                    'Rectified K': self.Knew_l.tolist()
+                },
+                'Left': {
+                    'Width': self.width_l,
+                    'Height': self.height_l,
+                    'Xi': float(np.asarray(self.xi_l).reshape(-1)[0]),
+                    'K': [
+                        self.intr_l[0, 0],
+                        self.intr_l[1, 1],
+                        self.intr_l[0, 2],
+                        self.intr_l[1, 2]
+                    ],
+                    'D': self.distort_l.flatten().tolist()
+                },
+                'Right': {
+                    'Width': self.width_r,
+                    'Height': self.height_r,
+                    'Xi': float(np.asarray(self.xi_r).reshape(-1)[0]),
+                    'K': [
+                        self.intr_r[0, 0],
+                        self.intr_r[1, 1],
+                        self.intr_r[0, 2],
+                        self.intr_r[1, 2]
+                    ],
+                    'D': self.distort_r.flatten().tolist()
+                },
+                'Rotate': self.R.squeeze().tolist(),
+                'Trans': self.t.squeeze().tolist(),
+                'RectifyRotateLeft': self.R1.tolist(),
+                'RectifyRotateRight': self.R2.tolist(),
+            }
         else:
             raise NotImplementedError
 
@@ -241,6 +300,14 @@ class StereoCalib:
             distort_r_values = [f"{self.distort_r[i, 0]}" for i in range(self.distort_r.size)]
             distort_r_string = f"[{', '.join(distort_r_values)}]"
             distortion_model = 'equidistant'
+        elif args.model == 'mei':
+            distort_l_values = [f"{v}" for v in self.distort_l.flatten()]
+            distort_l_string = f"[{', '.join(distort_l_values)}]"
+
+            distort_r_values = [f"{v}" for v in self.distort_r.flatten()]
+            distort_r_string = f"[{', '.join(distort_r_values)}]"
+
+            distortion_model = 'mei'
         else:
             raise NotImplementedError
         txt_data = f"""%YAML:1.0
@@ -269,6 +336,13 @@ stereo0:
 """
         if args.model == 'fish':
             txt_data += f'    fov_scale: {self.fov_scale}'
+        elif args.model == 'mei':
+            xi_l = float(np.asarray(self.xi_l).reshape(-1)[0])
+            xi_r = float(np.asarray(self.xi_r).reshape(-1)[0])
+
+            txt_data += f"""    xi_left: {xi_l}
+    xi_right: {xi_r}
+"""
 
         if path_save is not None:
             with open(path_save, 'w', encoding='utf-8') as f:
@@ -287,6 +361,13 @@ stereo0:
         fs.write("image_width", self.width_l)
         fs.write("image_height", self.height_l)
 
+        if args.model == "fish":
+            fs.write("distortion_model", "fisheye")
+        elif args.model == "mei":
+            fs.write("distortion_model", "mei")
+        else:
+            fs.write("distortion_model", "pinhole")
+
         fs.write("left_camera_matrix", self.intr_l)
         fs.write("left_distortion_coefficients", self.distort_l)
 
@@ -295,6 +376,16 @@ stereo0:
 
         fs.write("R", self.R)
         fs.write("T", self.t)
+
+        if args.model == "mei":
+            fs.write(
+                "xi_left",
+                float(np.asarray(self.xi_l).reshape(-1)[0])
+            )
+            fs.write(
+                "xi_right",
+                float(np.asarray(self.xi_r).reshape(-1)[0])
+            )
 
         fs.release()
 
@@ -373,6 +464,207 @@ stereo0:
         print(f"-- Auto selected fisheye fov_scale: {best_fov_scale:.3f}")
         return best_fov_scale
 
+    def find_min_valid_mei_focal_scale(
+            self,
+            size,
+            new_size,
+            R1,
+            R2,
+            min_scale=0.1,
+            max_scale=3.0,
+            max_iter=30,
+            tolerance=1e-4,
+            border=1.0):
+        """
+        Binary search the minimum focal scale for Mei RECTIFY_PERSPECTIVE.
+
+        Smaller focal scale -> larger FOV.
+        The returned scale guarantees that all rectified pixels of both
+        left and right images are mapped inside the original image.
+
+        Args:
+            size:
+                Original image size (width, height).
+
+            new_size:
+                Rectified image size (width, height).
+
+            R1, R2:
+                Stereo rectification rotations.
+
+            min_scale:
+                Lower bound of focal scale.
+
+            max_scale:
+                Upper bound of focal scale.
+
+            max_iter:
+                Maximum binary search iterations.
+
+            tolerance:
+                Stop condition for focal scale.
+
+            border:
+                Safety margin in the original image, in pixels.
+
+        Returns:
+            best_scale:
+                Minimum valid focal scale.
+
+            best_K:
+                Rectified perspective camera matrix.
+        """
+
+        width, height = size
+        new_width, new_height = new_size
+
+        base_fx = min(
+            float(self.intr_l[0, 0]),
+            float(self.intr_r[0, 0])
+        )
+
+        base_fy = min(
+            float(self.intr_l[1, 1]),
+            float(self.intr_r[1, 1])
+        )
+
+        # Scale focal length according to output resolution.
+        base_fx *= new_width / width
+        base_fy *= new_height / height
+
+        # Force identical principal points for stereo matching.
+        cx = (new_width - 1) * 0.5
+        cy = (new_height - 1) * 0.5
+
+        def build_K(scale):
+            return np.array([
+                [base_fx * scale, 0.0, cx],
+                [0.0, base_fy * scale, cy],
+                [0.0, 0.0, 1.0]
+            ], dtype=np.float64)
+
+        def check_camera_valid(Knew, K, D, xi, R):
+            map_x, map_y = cv2.omnidir.initUndistortRectifyMap(
+                K,
+                D,
+                xi,
+                R,
+                Knew,
+                new_size,
+                cv2.CV_32FC1,
+                cv2.omnidir.RECTIFY_PERSPECTIVE
+            )
+
+            valid = (
+                    np.isfinite(map_x) &
+                    np.isfinite(map_y) &
+                    (map_x >= border) &
+                    (map_x <= width - 1 - border) &
+                    (map_y >= border) &
+                    (map_y <= height - 1 - border)
+            )
+
+            return bool(np.all(valid))
+
+        def check_valid(scale):
+            Knew = build_K(scale)
+
+            valid_l = check_camera_valid(
+                Knew,
+                self.intr_l,
+                self.distort_l,
+                self.xi_l,
+                R1
+            )
+
+            if not valid_l:
+                return False
+
+            valid_r = check_camera_valid(
+                Knew,
+                self.intr_r,
+                self.distort_r,
+                self.xi_r,
+                R2
+            )
+
+            return valid_r
+
+        # ----------------------------------------------------------
+        # First make sure max_scale is valid.
+        # ----------------------------------------------------------
+
+        high = max_scale
+
+        while not check_valid(high):
+            high *= 1.5
+
+            if high > 20.0:
+                raise RuntimeError(
+                    'Cannot find a valid focal scale for '
+                    'Mei RECTIFY_PERSPECTIVE'
+                )
+
+        low = min_scale
+
+        # If min_scale is already valid, continue searching lower.
+        while check_valid(low) and low > 0.01:
+            high = low
+            low *= 0.5
+
+        # ----------------------------------------------------------
+        # Binary search:
+        #
+        # low  -> invalid / larger FOV
+        # high -> valid   / smaller FOV
+        #
+        # Search the smallest valid scale.
+        # ----------------------------------------------------------
+
+        for _ in range(max_iter):
+
+            mid = (low + high) * 0.5
+
+            if check_valid(mid):
+                high = mid
+            else:
+                low = mid
+
+            if high - low < tolerance:
+                break
+
+        best_scale = high
+        best_K = build_K(best_scale)
+
+        fx = float(best_K[0, 0])
+        fy = float(best_K[1, 1])
+
+        hfov = np.degrees(
+            2.0 * np.arctan(new_width / (2.0 * fx))
+        )
+
+        vfov = np.degrees(
+            2.0 * np.arctan(new_height / (2.0 * fy))
+        )
+
+        print(
+            f'-- Mei max valid FOV search: '
+            f'focal_scale={best_scale:.6f}'
+        )
+
+        print(
+            f'-- Mei rectified focal: '
+            f'fx={fx:.6f}, fy={fy:.6f}'
+        )
+
+        print(
+            f'-- Mei rectified FOV: '
+            f'HFOV={hfov:.2f} deg, '
+            f'VFOV={vfov:.2f} deg'
+        )
+
+        return best_scale, best_K
+
     def calc_map(self):
         if self.intr_l is None:
             raise ValueError('Internal and external parameters are not calculated!')
@@ -426,6 +718,86 @@ stereo0:
                                                                            new_size, cv2.CV_32F)
             self.map1_r, self.map2_r = cv2.fisheye.initUndistortRectifyMap(self.intr_r, self.distort_r, R2, P2,
                                                                            new_size, cv2.CV_32F)
+        elif args.model == 'mei':
+
+            # Stereo rectification rotation
+            self.R1, self.R2 = cv2.omnidir.stereoRectify(
+                self.R,
+                self.t
+            )
+
+            # Search the maximum valid perspective FOV.
+            self.mei_focal_scale, self.Knew_l = \
+                self.find_min_valid_mei_focal_scale(
+                    size=size,
+                    new_size=new_size,
+                    R1=self.R1,
+                    R2=self.R2,
+                    min_scale=0.1,
+                    max_scale=3.0,
+                    max_iter=30,
+                    tolerance=1e-4,
+                    border=1.0
+                )
+
+            # Left/right must use the same rectified intrinsic parameters.
+            self.Knew_r = self.Knew_l.copy()
+
+            self.map1_l, self.map2_l = cv2.omnidir.initUndistortRectifyMap(
+                self.intr_l,
+                self.distort_l,
+                self.xi_l,
+                self.R1,
+                self.Knew_l,
+                new_size,
+                cv2.CV_32FC1,
+                cv2.omnidir.RECTIFY_PERSPECTIVE
+            )
+
+            self.map1_r, self.map2_r = cv2.omnidir.initUndistortRectifyMap(
+                self.intr_r,
+                self.distort_r,
+                self.xi_r,
+                self.R2,
+                self.Knew_r,
+                new_size,
+                cv2.CV_32FC1,
+                cv2.omnidir.RECTIFY_PERSPECTIVE
+            )
+
+            fx = self.Knew_l[0, 0]
+            fy = self.Knew_l[1, 1]
+            cx = self.Knew_l[0, 2]
+            cy = self.Knew_l[1, 2]
+
+            self.Focal = float(fx)
+            self.B = float(np.linalg.norm(self.t))
+            self.cx = float(cx)
+            self.cy = float(cy)
+            self.doffs = 0.0
+
+            self.HFOV = np.degrees(
+                2.0 * np.arctan(new_size[0] / (2.0 * fx))
+            )
+            self.VFOV = np.degrees(
+                2.0 * np.arctan(new_size[1] / (2.0 * fy))
+            )
+
+            print('-- Mei RECTIFY_PERSPECTIVE')
+            print('-- Rectified size:', new_size)
+            print('-- Rectified K:\n', self.Knew_l)
+
+            print(
+                f'-- Rectified [fx, fy, cx, cy, baseline, doffs]: '
+                f'[{fx:.6f}, {fy:.6f}, {cx:.6f}, {cy:.6f}, '
+                f'{self.B:.6f}, {self.doffs:.6f}]'
+            )
+
+            print(
+                f'-- Rectified FOV: '
+                f'HFOV={self.HFOV:.2f}, '
+                f'VFOV={self.VFOV:.2f}'
+            )
         else:
             raise NotImplementedError
 
@@ -970,6 +1342,7 @@ stereo0:
             )
 
         return None
+
     def rectify_img(self, img_l, img_r):
         if self.map1_l is None:
             self.calc_map()
@@ -2507,7 +2880,86 @@ stereo0:
                                                                                      size,
                                                                                      criteria=stereo_calib_criteria,
                                                                                      flags=stereo_calib_flags)
-            pass
+        elif args.model == 'mei':
+            # omnidir requires:
+            # objectPoints: (1, N, 3), CV_32FC3/CV_64FC3
+            # imagePoints : (1, N, 2), CV_32FC2/CV_64FC2
+            if args.board_type == "aprilgrid":
+                pts_world_stereo, pts_img_l_stereo, pts_img_r_stereo = \
+                    self.rebuild_aprilgrid_points_by_duplicate_padding(
+                        pts_world=pts_world,
+                        pts_img_l=pts_img_l,
+                        pts_img_r=pts_img_r,
+                        min_points=24
+                    )
+            else:
+                pts_world_stereo = pts_world
+                pts_img_l_stereo = pts_img_l
+                pts_img_r_stereo = pts_img_r
+
+            pts_world_mei = [
+                np.ascontiguousarray(
+                    np.asarray(p, dtype=np.float64).reshape(1, -1, 3)
+                )
+                for p in pts_world_stereo
+            ]
+
+            pts_img_l_mei = [
+                np.ascontiguousarray(
+                    np.asarray(p, dtype=np.float64).reshape(1, -1, 2)
+                )
+                for p in pts_img_l_stereo
+            ]
+
+            pts_img_r_mei = [
+                np.ascontiguousarray(
+                    np.asarray(p, dtype=np.float64).reshape(1, -1, 2)
+                )
+                for p in pts_img_r_stereo
+            ]
+
+            stereo_calib_flags = 0
+            stereo_calib_criteria = (
+                cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER,
+                100,
+                1e-6
+            )
+            self.reproj_err_stereo, _, _, _, \
+                self.intr_l, self.xi_l, self.distort_l, \
+                self.intr_r, self.xi_r, self.distort_r, \
+                self.rvecs, self.tvecs, self.rvecsL, self.tvecsL, self.idx = \
+                self.reproj_err_stereo, _, _, _, \
+                    self.intr_l, self.xi_l, self.distort_l, \
+                    self.intr_r, self.xi_r, self.distort_r, \
+                    stereo_rvec, stereo_tvec, \
+                    self.rvecsL, self.tvecsL, self.idx = \
+                cv2.omnidir.stereoCalibrate(
+                    pts_world_mei,
+                    pts_img_l_mei,
+                    pts_img_r_mei,
+                    size,
+                    size,
+                    None, None, None,
+                    None, None, None,
+                    flags=stereo_calib_flags,
+                    criteria=stereo_calib_criteria
+                )
+
+            self.R, _ = cv2.Rodrigues(
+                np.asarray(stereo_rvec, dtype=np.float64).reshape(3, 1)
+            )
+
+            self.t = np.asarray(
+                stereo_tvec,
+                dtype=np.float64
+            ).reshape(3, 1)
+
+            # Board poses in left camera, used by following visualization code.
+            self.rvecs = self.rvecsL
+            self.tvecs = self.tvecsL
+
+            R_l = self.rvecsL
+            t_l = self.tvecsL
         else:
             raise NotImplementedError
         print('-- left camera matrix:\n', self.intr_l)
@@ -2516,167 +2968,167 @@ stereo0:
         print('-- right distortion coeffs:', self.distort_r)
         print('-- R:\n', self.R)
         print('-- T:\n', self.t)
-        if args.board_type == "aprilgrid" and args.model == 'fish':
-            manual_rms, manual_left, manual_right, _, _ = self.verify_stereo_reprojection_error(
-                pts_world_stereo,
-                pts_img_l_stereo,
-                pts_img_r_stereo
-            )
-        else:
-            manual_rms, manual_left, manual_right, _, _ = self.verify_stereo_reprojection_error(
+        if args.model != 'mei':
+            if args.board_type == "aprilgrid" and args.model == 'fish':
+                manual_rms, manual_left, manual_right, _, _ = self.verify_stereo_reprojection_error(
+                    pts_world_stereo,
+                    pts_img_l_stereo,
+                    pts_img_r_stereo
+                )
+            else:
+                manual_rms, manual_left, manual_right, _, _ = self.verify_stereo_reprojection_error(
+                    pts_world,
+                    pts_img_l,
+                    pts_img_r
+                )
+            manual_rms_all, manual_left_all, manual_right_all, mean_left_l2, mean_right_l2 = self.verify_stereo_reprojection_error(
                 pts_world,
                 pts_img_l,
                 pts_img_r
             )
-        manual_rms_all, manual_left_all, manual_right_all, mean_left_l2, mean_right_l2 = self.verify_stereo_reprojection_error(
-            pts_world,
-            pts_img_l,
-            pts_img_r
-        )
-        print(f'-- OpenCV stereo reprojection error: {self.reproj_err_stereo}')
-        print(f'-- Manual left reprojection error : {mean_left_l2:.6f}')
-        print(f'-- Manual right reprojection error: {mean_right_l2:.6f}')
-        print(f'-- Manual stereo reprojection error: {manual_rms}')
-        print(f'-- Manual all stereo reprojection error: {manual_rms_all}')
-        # ====================== Draw reprojection overlay ======================
-        reproj_dir = os.path.join(dir_l, '..', f'reproject_overlay_{args.model}')
-        os.makedirs(reproj_dir, exist_ok=True)
+            print(f'-- OpenCV stereo reprojection error: {self.reproj_err_stereo}')
+            print(f'-- Manual left reprojection error : {mean_left_l2:.6f}')
+            print(f'-- Manual right reprojection error: {mean_right_l2:.6f}')
+            print(f'-- Manual stereo reprojection error: {manual_rms}')
+            print(f'-- Manual all stereo reprojection error: {manual_rms_all}')
+            # ====================== Draw reprojection overlay ======================
+            reproj_dir = os.path.join(dir_l, '..', f'reproject_overlay_{args.model}')
+            os.makedirs(reproj_dir, exist_ok=True)
 
-        all_reproj_l, all_reproj_r = self.compute_all_reprojected_corners_from_stereo(
-            pts_world
-        )
-        for i in range(len(pts_world)):
-            img_l = cv2.imread(valid_images_l[i], cv2.IMREAD_GRAYSCALE)
-            img_r = cv2.imread(valid_images_r[i], cv2.IMREAD_GRAYSCALE)
-
-            base_l = os.path.splitext(os.path.basename(valid_images_l[i]))[0]
-            base_r = os.path.splitext(os.path.basename(valid_images_r[i]))[0]
-
-            self.draw_reproject_overlay(
-                img_l,
-                pts_img_l[i],
-                all_reproj_l[i],
-                os.path.join(reproj_dir, f'{i + 1:03}-{base_l}-left-overlay.png')
+            all_reproj_l, all_reproj_r = self.compute_all_reprojected_corners_from_stereo(
+                pts_world
             )
+            for i in range(len(pts_world)):
+                img_l = cv2.imread(valid_images_l[i], cv2.IMREAD_GRAYSCALE)
+                img_r = cv2.imread(valid_images_r[i], cv2.IMREAD_GRAYSCALE)
 
-            self.draw_reproject_overlay(
-                img_r,
-                pts_img_r[i],
-                all_reproj_r[i],
-                os.path.join(reproj_dir, f'{i + 1:03}-{base_r}-right-overlay.png')
-            )
+                base_l = os.path.splitext(os.path.basename(valid_images_l[i]))[0]
+                base_r = os.path.splitext(os.path.basename(valid_images_r[i]))[0]
 
-        # ====================== Draw all corners distribution ======================
-        reproj_dir = os.path.join(dir_l, '..', f'reproject_distribution_{args.model}')
-        os.makedirs(reproj_dir, exist_ok=True)
+                self.draw_reproject_overlay(
+                    img_l,
+                    pts_img_l[i],
+                    all_reproj_l[i],
+                    os.path.join(reproj_dir, f'{i + 1:03}-{base_l}-left-overlay.png')
+                )
 
-        image_size_l = (self.width_l, self.height_l)
-        image_size_r = (self.width_r, self.height_r)
+                self.draw_reproject_overlay(
+                    img_r,
+                    pts_img_r[i],
+                    all_reproj_r[i],
+                    os.path.join(reproj_dir, f'{i + 1:03}-{base_r}-right-overlay.png')
+                )
 
-        self.draw_all_corners_distribution(
-            image_size_l,
-            pts_img_l,
-            all_reproj_l,
-            os.path.join(reproj_dir, 'corner_distribution_left.png'),
-            title='left camera corner distribution',
-            stereo_rms=manual_rms_all
-        )
+            # ====================== Draw all corners distribution ======================
+            reproj_dir = os.path.join(dir_l, '..', f'reproject_distribution_{args.model}')
+            os.makedirs(reproj_dir, exist_ok=True)
 
-        self.draw_all_corners_distribution(
-            image_size_r,
-            pts_img_r,
-            all_reproj_r,
-            os.path.join(reproj_dir, 'corner_distribution_right.png'),
-            title='right camera corner distribution',
-            stereo_rms=manual_rms_all
-        )
+            image_size_l = (self.width_l, self.height_l)
+            image_size_r = (self.width_r, self.height_r)
 
-        if args.model == 'pinhole':
-            per_view_errors = np.asarray(self.perViewErrors)
-
-            per_view_left = per_view_errors[:, 0]
-            per_view_right = per_view_errors[:, 1]
-
-        elif args.model == 'fish':
-            per_view_left, per_view_right = self.compute_fisheye_per_view_errors(
-                pts_world,
+            self.draw_all_corners_distribution(
+                image_size_l,
                 pts_img_l,
-                pts_img_r,
-                self.rvecs,
-                self.tvecs
+                all_reproj_l,
+                os.path.join(reproj_dir, 'corner_distribution_left.png'),
+                title='left camera corner distribution',
+                stereo_rms=manual_rms_all
             )
 
-        else:
-            raise NotImplementedError
+            self.draw_all_corners_distribution(
+                image_size_r,
+                pts_img_r,
+                all_reproj_r,
+                os.path.join(reproj_dir, 'corner_distribution_right.png'),
+                title='right camera corner distribution',
+                stereo_rms=manual_rms_all
+            )
 
-        bar_ymax = max(
-            float(np.max(per_view_left)),
-            float(np.max(per_view_right)),
-            1.0
-        )
-        bar_ymax = math.ceil(bar_ymax * 10) / 10.0
+            if args.model == 'pinhole':
+                per_view_errors = np.asarray(self.perViewErrors)
 
-        self.draw_reprojection_error_bar(
-            per_view_left,
-            os.path.join(reproj_dir, 'reprojection_error_bar_left.png'),
-            title='Left camera RMS reprojection error per image',
-            ymax=bar_ymax
-        )
+                per_view_left = per_view_errors[:, 0]
+                per_view_right = per_view_errors[:, 1]
 
-        self.draw_reprojection_error_bar(
-            per_view_right,
-            os.path.join(reproj_dir, 'reprojection_error_bar_right.png'),
-            title='Right camera RMS reprojection error per image',
-            ymax=bar_ymax
-        )
+            elif args.model == 'fish':
+                per_view_left, per_view_right = self.compute_fisheye_per_view_errors(
+                    pts_world,
+                    pts_img_l,
+                    pts_img_r,
+                    self.rvecs,
+                    self.tvecs
+                )
+            else:
+                raise NotImplementedError
 
-        self.draw_reprojection_error_lr_compare(
-            per_view_left,
-            per_view_right,
-            os.path.join(reproj_dir, 'reprojection_error_lr_compare.png'),
-            title='Left vs Right RMS reprojection error per image',
-            ymax=bar_ymax
-        )
+            bar_ymax = max(
+                float(np.max(per_view_left)),
+                float(np.max(per_view_right)),
+                1.0
+            )
+            bar_ymax = math.ceil(bar_ymax * 10) / 10.0
 
-        print(f'-- Save corner distribution images: {os.path.abspath(reproj_dir)}')
-        # ====================== Draw calibration pose distribution ======================
-        pose_dir = os.path.join(dir_l, '..', f'pose_distribution_{args.model}')
-        os.makedirs(pose_dir, exist_ok=True)
+            self.draw_reprojection_error_bar(
+                per_view_left,
+                os.path.join(reproj_dir, 'reprojection_error_bar_left.png'),
+                title='Left camera RMS reprojection error per image',
+                ymax=bar_ymax
+            )
 
-        if args.board_type == "chessboard":
-            pose_block_size = block_size
-            pose_rows = row
-            pose_cols = col
-        else:
-            pose_block_size = args.tag_size + args.tag_space
-            pose_rows = row
-            pose_cols = col
+            self.draw_reprojection_error_bar(
+                per_view_right,
+                os.path.join(reproj_dir, 'reprojection_error_bar_right.png'),
+                title='Right camera RMS reprojection error per image',
+                ymax=bar_ymax
+            )
 
-        self.draw_pose_distribution_matlab_style(
-            R_l,
-            t_l,
-            pose_rows,
-            pose_cols,
-            pose_block_size,
-            os.path.join(pose_dir, f'left_{args.pose_view}_pose_distribution.png'),
-            pose_view=args.pose_view
-        )
+            self.draw_reprojection_error_lr_compare(
+                per_view_left,
+                per_view_right,
+                os.path.join(reproj_dir, 'reprojection_error_lr_compare.png'),
+                title='Left vs Right RMS reprojection error per image',
+                ymax=bar_ymax
+            )
 
-        self.draw_pose_distribution_matlab_style(
-            R_r,
-            t_r,
-            pose_rows,
-            pose_cols,
-            pose_block_size,
-            os.path.join(pose_dir, f'right_{args.pose_view}_pose_distribution.png'),
-            pose_view=args.pose_view
-        )
+            print(f'-- Save corner distribution images: {os.path.abspath(reproj_dir)}')
+            # ====================== Draw calibration pose distribution ======================
+            pose_dir = os.path.join(dir_l, '..', f'pose_distribution_{args.model}')
+            os.makedirs(pose_dir, exist_ok=True)
 
-        print(f'-- Save pose distribution images: {os.path.abspath(pose_dir)}')
-        # ==============================================================================
+            if args.board_type == "chessboard":
+                pose_block_size = block_size
+                pose_rows = row
+                pose_cols = col
+            else:
+                pose_block_size = args.tag_size + args.tag_space
+                pose_rows = row
+                pose_cols = col
 
-        print(f'-- Save reprojection overlay images: {os.path.abspath(reproj_dir)}')
-        # =====================================================================
+            self.draw_pose_distribution_matlab_style(
+                R_l,
+                t_l,
+                pose_rows,
+                pose_cols,
+                pose_block_size,
+                os.path.join(pose_dir, f'left_{args.pose_view}_pose_distribution.png'),
+                pose_view=args.pose_view
+            )
+
+            self.draw_pose_distribution_matlab_style(
+                R_r,
+                t_r,
+                pose_rows,
+                pose_cols,
+                pose_block_size,
+                os.path.join(pose_dir, f'right_{args.pose_view}_pose_distribution.png'),
+                pose_view=args.pose_view
+            )
+
+            print(f'-- Save pose distribution images: {os.path.abspath(pose_dir)}')
+            # ==============================================================================
+
+            print(f'-- Save reprojection overlay images: {os.path.abspath(reproj_dir)}')
+            # =====================================================================
 
         self.calc_map()
         print('-- ======================= Stereo Calib End =======================')
@@ -3413,20 +3865,8 @@ if __name__ == '__main__':
     # python calib.py --raw_dir=D:\3_HoBot\3_RDK_X3_X5\14_Stereo\data\sc1336_raw_720p\raw --row=10 --col=6 --block_size=40 --model=fish
     # 将combine的图像拆分成左右图像
     print('=> =================== 1 ====================')
-    assert args.model in ['pinhole', 'fish']
-    # =========== 需要设置的参数 ===========
-    print(colormsg(f'=> param:'
-                   f'=> raw_dir={args.raw_dir}\n'
-                   f'=> board_type={args.board_type}\n'
-                   f'=> row={args.row}\n'
-                   f'=> col={args.col}\n'
-                   f'=> block_size={args.block_size}\n'
-                   f'=> left_down={args.left_down}\n'
-                   f'=> rect_w={args.rect_w}\n'
-                   f'=> rect_h={args.rect_h}\n'
-                   f'=> model={args.model}\n'
-                   ))
-    # =========== 需要设置的参数 ===========
+    assert args.model in ['pinhole', 'fish', 'mei']
+
     if os.path.isdir(rf'{args.raw_dir}/../chessboard'):
         shutil.rmtree(rf'{args.raw_dir}/../chessboard')
     if os.path.isdir(rf'{args.raw_dir}/../aprilgrid'):
@@ -3659,7 +4099,7 @@ if __name__ == '__main__':
         cv2.imwrite(os.path.join(result_dir, f'{i + 1:>03}-visual-right.png'), img_r_rectified)
         # break
 
-    summary_txt = os.path.join(epipolar_dir,"epipolar_alignment_summary.txt")
+    summary_txt = os.path.join(epipolar_dir, "epipolar_alignment_summary.txt")
     with open(summary_txt, "w", encoding="utf-8") as f:
         if len(all_epipolar_dy) > 0:
             all_epipolar_dy = np.asarray(all_epipolar_dy, dtype=np.float64)
