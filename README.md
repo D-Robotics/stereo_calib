@@ -1,109 +1,195 @@
 # Stereo Calibration
 
-[Chinese](./README_CN.md) | English
+Stereo camera calibration and epipolar rectification implemented with OpenCV. It supports two calibration board types — **chessboard** and **AprilGrid** — and three lens distortion models — **pinhole**, **fisheye**, and **Mei omnidirectional**.
 
-## 1. Document Description
+## 1. File Description
 
-- [calib.py](calib.py): Implementation of calibration and epipolar rectification code
-- [sgbm.py](sgbm.py): Implementation of the sgmb algorithm
-- [data](data): Data Directory
-  
-## 2. Install the dependency packages first
+| File / Directory            | Description                                                      |
+| --------------------------- | ---------------------------------------------------------------- |
+| [calib.py](calib.py)         | Entry point: calibration + epipolar rectification                |
+| [headless_calib.py](headless_calib.py) | Entry point for headless (no GUI) environments         |
+| [calib/](calib)             | Calibration library: base class + 3 model subclasses + 2 board strategies |
+| [sgbm.py](sgbm.py)           | SGBM disparity / depth / point cloud                             |
+| [utils/](utils)             | Helper utilities (point cloud, pseudo color, string)             |
+| [data/](data)               | Raw images (`*_ori/raw`) and generated results (`*_ori/`)        |
+
+## 2. Calibration Boards
+
+Raw images must be **combined stereo images**: the **top half is the left camera** and the **bottom half is the right camera** by default (see `--left_down`).
+
+### 2.1 Chessboard
+
+![chessboard board](doc/board_chessboard.png)
+
+| Argument                 | Meaning                                        |
+| ------------------------ | ---------------------------------------------- |
+| `--board_type chessboard` | Select the chessboard board                     |
+| `--row` / `--col`         | Number of **inner corners** per row / column   |
+| `--block_size`            | Side length of one square (mm)                 |
+
+### 2.2 AprilGrid
+
+![aprilgrid board](doc/board_aprilgrid.png)
+
+| Argument               | Meaning                                   |
+| ---------------------- | ----------------------------------------- |
+| `--board_type aprilgrid` | Select the AprilGrid board               |
+| `--row` / `--col`       | Number of **tags** per row / column      |
+| `--tag_size`            | Side length of one AprilTag (mm)         |
+| `--tag_space`           | Gap between adjacent tags (mm)           |
+| `--dictionary`          | AprilTag family, e.g. `t36h11` (default) |
+
+## 3. Lens Models
+
+| Model     | Description                                                                 |
+| --------- | --------------------------------------------------------------------------- |
+| `pinhole` | Standard pinhole model (`cv2.calibrateCamera` + `cv2.stereoCalibrateExtended`) |
+| `fish`    | Fisheye model (`cv2.fisheye`), for wide-angle / fisheye lenses              |
+| `mei`     | Mei omnidirectional model (`cv2.omnidir`), for ultra-wide / fisheye lenses  |
+
+For a heavily distorted lens, prefer `fish` or `mei`. It is recommended to try several models and pick the one with the lowest stereo reprojection error.
+
+## 4. Install Dependencies
 
 ```shell
-# opencv version MUST >= 4.5
-pip install opencv-python
+# opencv >= 4.5 (the contrib build is required for the mei model / cv2.omnidir)
+pip install opencv-contrib-python
+pip install numpy
+pip install matplotlib
+pip install aprilgrid
+
+# optional, for sgbm.py point cloud
 pip install open3d
 ```
 
-## 3. Run the code again
+## 5. Data Preparation
 
-1. More than 20 checkerboard images need to be collected, and the collected data should be placed in `./data/calib_imgs/raw`  directory, or a custom directory can also be used.
-  
-  - Note that **when capturing images, ensure that the camera and the checkerboard are in a stationary state**. The checkerboard should be mainly located in the central area of the image, and it is also appropriate to capture some images with the checkerboard located at the edge of the image; otherwise, calibration may easily fail. 
-  - The distance for data collection depends on the size of the checkerboard. In the example, the size of the checkerboard calibration target is 120cm * 90cm, and the collection distance is approximately 50cm to 200cm. **The checkerboard should occupy 30% to 80% of the image area** to ensure that the corner points can be clearly detected, as shown in the figure. 
-  ![combine_001.png](data%2Fcalib_imgs%2Fraw%2Fcombine_001.png)
-  ![combine_020.png](data%2Fcalib_imgs%2Fraw%2Fcombine_020.png)
-  - The collection angle can be approximately between -30° and 30°. You can adjust the angle of the checkerboard or the camera angle, as shown in the figure. 
-  ![combine_001.png](data%2Fcalib_imgs%2Fraw%2Fcombine_012.png)
-  ![combine_001.png](data%2Fcalib_imgs%2Fraw%2Fcombine_009.png)
-  ![calib_raw.png](doc%2Fcalib_raw.png)
- 
-2. Then run [calib.py](calib.py) for calibration, where `raw_dir` needs to be set to the directory of the checkerboard images, 
-`row`, `col`, `block_size` should be set according to the size of the checkerboard. For details, please refer to the figure below. 
-`model` can be set to either `fish` or `pinhole`, depending on the distortion level of your lens, if distortion is kind of heavy,
-better to use `fish`. But it is recommended to try both fish and pinhole and choose the one that gives the best result.
-The program execution command is as follows 
-  
-```shell
-#  use pinhole
-python calib.py --raw_dir=./data/calib_imgs/raw --row=12 --col=9 --block_size=100 --model=pinhole
-```
-![chessboard.png](doc%2Fchessboard.png)
+1. Capture at least **20 stereo image pairs**.
+2. Put the raw combined images into `./data/chessboard_ori/raw` (chessboard) or `./data/aprilgrid_ori/raw` (AprilGrid), or use a custom directory via `--raw_dir`.
+3. Keep the camera and the board **stationary** during each capture. The board should occupy roughly **30% ~ 80%** of the image, be mostly centered, and include some frames at the image edges and some tilted within about ±30°.
+4. Alternatively, supply already-split left/right images via `--left_dir` / `--right_dir` (see 6.4).
 
+## 6. Run Calibration
+
+### 6.1 Chessboard (20 × 11 inner corners, 60 mm square)
 
 ```shell
-#  use fish
-python calib.py --raw_dir=./fish_data/raw --row=21 --col=12 --block_size=60 --model=fish
+# pinhole model
+python calib.py --raw_dir=./data/chessboard_ori/raw --board_type=chessboard --row=20 --col=11 --block_size=60 --model=pinhole
+
+# fisheye model
+python calib.py --raw_dir=./data/chessboard_ori/raw --board_type=chessboard --row=20 --col=11 --block_size=60 --model=fish
+
+# Mei omnidirectional model
+python calib.py --raw_dir=./data/chessboard_ori/raw --board_type=chessboard --row=20 --col=11 --block_size=60 --model=mei
 ```
 
-![chessboard.png](doc%2Fnew_board.png)
+### 6.2 AprilGrid (11 × 8 tags, 55 mm tag, 16.5 mm gap)
 
-3. After running, the following results will be produced 
-  
-  |  item  |   description    |
-  |  ----  | ----  |
-  | chessboard  | chessboard corner render result |
-  | left  | original left image |
-  | right  | original right image |
-  | rectify  | rectified image |
-  | calib_xxxx.json  | calibration result in json format |
-  | stereo_xxxx.yaml  | calibration result in yaml format |
-  
-![calib_result.png](doc%2Fcalib_result_eng.png)
+```shell
+# pinhole model
+python calib.py --raw_dir=./data/aprilgrid_ori/raw --board_type=aprilgrid --row=11 --col=8 --tag_size=55 --tag_space=16.5 --model=pinhole
 
-4. Need to confirm whether the calibration results are correct, check if the reprojection error in the `calib.json` file is less than 0.5, 
-and check if the images in the `rectify` folder have been successfully rectified
-  
+# fisheye model
+python calib.py --raw_dir=./data/aprilgrid_ori/raw --board_type=aprilgrid --row=11 --col=8 --tag_size=55 --tag_space=16.5 --model=fish
 
-5. Calibration failure cases
-  
-- Reprojection error is greater than 0.5 
-  
-![calib_error1.png](doc%2Fcalib_error1.png)
+# Mei omnidirectional model
+python calib.py --raw_dir=./data/aprilgrid_ori/raw --board_type=aprilgrid --row=11 --col=8 --tag_size=55 --tag_space=16.5 --model=mei
+```
 
-- The reprojection error is less than 0.5, but the calibration parameters are abnormal, `rectify`
- The images in the folder are completely incorrect 
-  
-![calib_error1.png](doc%2Fcalib_error2.png)
+> For headless (no display) environments, replace `calib.py` with `headless_calib.py`; the arguments are identical:
+> ```shell
+> python headless_calib.py --raw_dir=./data/chessboard_ori/raw --board_type=chessboard --row=20 --col=11 --block_size=60 --model=pinhole
+> ```
 
-- The reprojection error is less than 0.5, `rectify`
-  There are anomalies in the images in the folder. In this case,
-   the calibration parameters are not completely unusable, but they will affect the depth accuracy. For example 
-  
-![calib_error2.png](doc%2Fcalib_error3.png)
+### 6.3 Full Command-line Arguments
 
-![calib_error2.png](doc%2Fcalib_error4.png)
+| Argument                        | Default             | Description                                                                 |
+| ------------------------------- | ------------------- | --------------------------------------------------------------------------- |
+| `--raw_dir`                     | `./data/chessboard_ori/raw` | Directory of raw combined stereo images                              |
+| `--left_dir` / `--right_dir`    | (none)              | Pre-split left / right image dirs; when both set, take priority over `--raw_dir` |
+| `--board_type`                  | `chessboard`        | `chessboard` or `aprilgrid`                                                 |
+| `--row`                         | `20`                | Chessboard: inner corners per row; AprilGrid: tags per row                  |
+| `--col`                         | `11`                | Chessboard: inner corners per column; AprilGrid: tags per column            |
+| `--block_size`                  | `60`                | Chessboard square side length (mm)                                          |
+| `--left_down`                   | (off)               | Off: left up / right down; On: left down / right up                          |
+| `--tag_size`                    | `70`                | AprilGrid tag side length (mm)                                              |
+| `--tag_space`                   | `21`                | AprilGrid tag gap (mm)                                                      |
+| `--dictionary`                  | `t36h11`            | AprilGrid tag family, e.g. `t36h11` or `t36h11b1`                           |
+| `--rect_w` / `--rect_h`         | `-1`                | Rectified image size; `-1` means keep the original size                     |
+| `--model`                       | `pinhole`           | `pinhole`, `fish`, or `mei`                                                 |
+| `--pose_view`                   | `camera`            | `camera`: draw camera poses in board frame; `board`: draw board poses in camera frame |
+| `--fish_fill_duplicate_points`  | (off)               | Experimental: pad AprilGrid points so every frame has the same point count  |
 
-![calib_error2.png](doc%2Fcalib_error5.png)
+### 6.4 Pre-split Left/Right Images
 
-![calib_error2.png](doc%2Fcalib_error6.png)
+Instead of combined (top/bottom) images, you can point directly at two directories that already hold the left and right images separately. The two directories must contain the **same number** of images, with matching file names in the same sorted order.
 
-![calib_error2.png](doc%2Fcalib_error7.png)
+```shell
+# pre-split left/right dirs (skip the combine split step)
+python calib.py --left_dir=./data/chessboard_ori/left --right_dir=./data/chessboard_ori/right \
+    --board_type=chessboard --row=20 --col=11 --block_size=60 --model=pinhole
 
-If the above situation occurs, please recollect the image and then perform calibration 
+python calib.py --left_dir=./data/aprilgrid_ori/left --right_dir=./data/aprilgrid_ori/right \
+    --board_type=aprilgrid --row=11 --col=8 --tag_size=55 --tag_space=16.5 --model=mei
+```
 
+When `--left_dir` and `--right_dir` are both given, `--raw_dir` and `--left_down` are ignored. Generated results are written under the parent of `--left_dir`.
 
-## 4. Calibration Configuration
+## 7. Output
 
-In the [calib.py](calib.py) code, there are two flags that can be set, 
-one is `calib_flags` for mono calibration, and the other is `stereo_calib_flags` for stereo calibration
+After a successful run, the following are produced under the parent of `raw_dir` (e.g. `./data/chessboard_ori`):
 
-Currently set `calib_flags=None`, `stereo_calib_flags=cv2.CALIB_USE_INTRINSIC_GUESS | cv2.CALIB_RATIONAL_MODEL` in `pinhole`, 
-and set `stereo_calib_flags=cv2.fisheye.CALIB_RECOMPUTE_EXTRINSIC | cv2.fisheye.CALIB_CHECK_COND | cv2.fisheye.CALIB_FIX_SKEW` in `fish`
-the reprojection error of the calibration is small.
+| Item                             | Description                                      |
+| -------------------------------- | ------------------------------------------------ |
+| `left/`, `right/`                | Split left / right raw images                     |
+| `chessboard/` or `aprilgrid/`    | Detected corner / tag visualization               |
+| `rectify_{model}/`               | Rectified left / right images                     |
+| `pose_distribution_{model}/`     | Board / camera pose distribution                  |
+| `reproject_distribution_{model}/` | Reprojection error distribution                  |
+| `reproject_overlay_{model}/`     | Reprojected points overlaid on the images         |
+| `epipolar_alignment_{model}/`    | Epipolar alignment check images + summary         |
+| `rectified_size_check_{model}/`  | Rectified board physical-size check               |
+| `calib_{model}.json`             | Calibration result (JSON)                         |
+| `stereo_{model}.yaml`            | Calibration result (YAML)                         |
+| `stereo_opencv_{model}.yaml`     | Calibration result (OpenCV FileStorage YAML)      |
 
-Output log is as follows:
+## 8. Verify Results
+
+1. Check that the **stereo reprojection error** printed at the end of the log is **< 0.5**.
+2. Check that the images in `rectify_{model}/` are correctly rectified.
+
+If both checks pass, the calibration is successful. Otherwise, see the failure cases below and recollect the images.
+
+## 9. Calibration Failure Cases
+
+- Reprojection error greater than 0.5.
+
+  ![calib_error1.png](doc/calib_error1.png)
+
+- Reprojection error less than 0.5, but the calibration parameters are abnormal and the `rectify` images are completely wrong.
+
+  ![calib_error2.png](doc/calib_error2.png)
+
+- Reprojection error less than 0.5, but the `rectify` images have anomalies. The parameters are not completely unusable, but they will degrade depth accuracy. For example:
+
+  ![calib_error3.png](doc/calib_error3.png)
+  ![calib_error4.png](doc/calib_error4.png)
+  ![calib_error5.png](doc/calib_error5.png)
+  ![calib_error6.png](doc/calib_error6.png)
+  ![calib_error7.png](doc/calib_error7.png)
+
+If any of the above occurs, recollect the images and calibrate again.
+
+## 10. Calibration Configuration
+
+Two flag sets are configurable in the calibration library:
+
+- `pinhole`: `cv2.CALIB_USE_INTRINSIC_GUESS | cv2.CALIB_RATIONAL_MODEL`
+- `fish`: `cv2.fisheye.CALIB_RECOMPUTE_EXTRINSIC | cv2.fisheye.CALIB_CHECK_COND | cv2.fisheye.CALIB_FIX_SKEW`
+
+A typical output log looks like:
+
 ```shell
 -- ====================== Stereo Calib Start ======================
 ...
@@ -112,74 +198,19 @@ Output log is as follows:
  [[658.1741247    0.         646.05353639]
  [  0.         658.30601712 548.53666377]
  [  0.           0.           1.        ]]
--- left distortion coeffs: [[-0.0199456 ]
- [-0.00640722]
- [ 0.01037764]
- [-0.00745861]]
--- right camera matrix:
- [[659.09415164   0.         641.17852313]
- [  0.         659.12030536 546.31961247]
- [  0.           0.           1.        ]]
--- right distortion coeffs: [[-0.0193645 ]
- [-0.00300522]
- [ 0.00317018]
- [-0.00358357]]
--- R:
- [[ 0.99999446  0.00302244  0.0013916 ]
- [-0.00301419  0.99997809 -0.00589311]
- [-0.00140938  0.00588888  0.99998167]]
--- T:
- [[-7.96251331e+01]
- [ 1.82031895e-01]
- [ 7.47745585e-02]]
 -- Stereo reprojection error: 0.12937212606379386
 -- F B cx cy doffs fov_scale: 612.5314060500974, 79.6253762710031, 648.7790623361407, 550.2822714476908, -0.0 0.8
 -- ======================= Stereo Calib End =======================
--- F B cx cy doffs: 612.5314060500974, 79.6253762710031, 648.7790623361407, 550.2822714476908, -0.0
-Save Json: /home/zhy/c-lab/stereo/stereo_calib/fish_data/calib_fish.json
-Save yaml: /home/zhy/c-lab/stereo/stereo_calib/fish_data/stereo_fish.yaml
-=> =================== 3 ====================
-=> =================== 4 ====================
-=> Rectify img: ./fish_data/raw/../left/left_002.png ./fish_data/raw/../right/right_002.png
-=> Rectify img: ./fish_data/raw/../left/left_003.png ./fish_data/raw/../right/right_003.png
-=> Rectify img: ./fish_data/raw/../left/left_004.png ./fish_data/raw/../right/right_004.png
-=> Rectify img: ./fish_data/raw/../left/left_005.png ./fish_data/raw/../right/right_005.png
-=> Rectify img: ./fish_data/raw/../left/left_006.png ./fish_data/raw/../right/right_006.png
-=> Rectify img: ./fish_data/raw/../left/left_007.png ./fish_data/raw/../right/right_007.png
-=> Rectify img: ./fish_data/raw/../left/left_008.png ./fish_data/raw/../right/right_008.png
-=> Rectify img: ./fish_data/raw/../left/left_009.png ./fish_data/raw/../right/right_009.png
-=> Rectify img: ./fish_data/raw/../left/left_010.png ./fish_data/raw/../right/right_010.png
-=> Rectify img: ./fish_data/raw/../left/left_011.png ./fish_data/raw/../right/right_011.png
-=> Rectify img: ./fish_data/raw/../left/left_012.png ./fish_data/raw/../right/right_012.png
-=> Rectify img: ./fish_data/raw/../left/left_013.png ./fish_data/raw/../right/right_013.png
-=> Rectify img: ./fish_data/raw/../left/left_014.png ./fish_data/raw/../right/right_014.png
-=> Rectify img: ./fish_data/raw/../left/left_015.png ./fish_data/raw/../right/right_015.png
-=> Rectify img: ./fish_data/raw/../left/left_016.png ./fish_data/raw/../right/right_016.png
-=> Rectify img: ./fish_data/raw/../left/left_017.png ./fish_data/raw/../right/right_017.png
-=> Rectify img: ./fish_data/raw/../left/left_018.png ./fish_data/raw/../right/right_018.png
-=> Rectify img: ./fish_data/raw/../left/left_019.png ./fish_data/raw/../right/right_019.png
-=> Rectify img: ./fish_data/raw/../left/left_020.png ./fish_data/raw/../right/right_020.png
-=> Rectify img: ./fish_data/raw/../left/left_021.png ./fish_data/raw/../right/right_021.png
-=> Rectify img: ./fish_data/raw/../left/left_022.png ./fish_data/raw/../right/right_022.png
-=> Rectify img: ./fish_data/raw/../left/left_023.png ./fish_data/raw/../right/right_023.png
-=> Rectify img: ./fish_data/raw/../left/left_024.png ./fish_data/raw/../right/right_024.png
-=> Rectify img: ./fish_data/raw/../left/left_025.png ./fish_data/raw/../right/right_025.png
-=================================================================================
+...
 => The reprojection error is less than 0.5, and the calibration is successful.
-Please confirm whether the image in the `rectify` directory has been corrected successfully.
-=================================================================================
 ```
 
-## 5. Epipolar rectification
+## 11. Epipolar Rectification
 
-The epipolar rectification code is also in [calib.py](calib.py), and there is also a flag that can be set:  When 
-`flags = cv2.CALIB_ZERO_DISPARITY`,  the principal point positions of the left and right images are the same, 
-When `flags = 0`,  the principal point positions of the left and right images are different, 
-retaining a larger field of view (FOV), and at this time doffs is not equal to 0 
+The rectification code is in [calib.py](calib.py) (via the `calib/` library). When `cv2.CALIB_ZERO_DISPARITY` is set, the principal points of the left and right images are forced to be equal; when it is `0`, the principal points may differ, keeping a larger field of view (FOV), in which case `doffs` is not 0.
 
-The formula for depth calculation is: Depth = F * B / (Disparity + Doffs) 
+The depth formula is: `Depth = F * B / (Disparity + Doffs)`.
 
-## 6. SGMB Calculation Depth
+## 12. SGBM Depth
 
-By inputting the corrected image and corrected intrinsic parameters, disparity, depth, 
-and point cloud can be calculated via [sgbm.py](sgbm.py) 
+Given the rectified images and rectified intrinsics, disparity, depth, and point cloud can be computed with [sgbm.py](sgbm.py).

@@ -1,2 +1,16 @@
 .idea
 __pycache__
+*.pyc
+
+# Python virtual environment
+.venv/
+
+# ---------------------------------------------------------------------------
+# Calibration generated artifacts (keep raw/ images tracked)
+#   raw 图放在 data/{chessboard,aprilgrid}_ori/raw/（会被 git 跟踪）；
+#   标定产物都输出到 {board}_ori/ 下（raw/ 之外的子目录/文件），忽略。
+# ---------------------------------------------------------------------------
+data/chessboard_ori/*
+!data/chessboard_ori/raw/
+data/aprilgrid_ori/*
+!data/aprilgrid_ori/raw/

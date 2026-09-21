@@ -1,0 +1,14 @@
+# Stereo calibration runtime dependencies.
+# The version numbers in the comments are the ones this repo was tested with.
+
+# OpenCV with contrib modules (required for cv2.omnidir / mei and cv2.fisheye).
+# In a headless / no-GUI container, use `opencv-contrib-python-headless` instead.
+opencv-contrib-python>=4.10    # tested: 4.10.0
+
+numpy>=1.24                    # tested: 2.2.6
+matplotlib>=3.5                # tested: 3.10.9
+aprilgrid>=0.4                 # tested: 0.5.0
+PyYAML>=6.0                    # tested: 6.0.3
+
+# Optional: only needed by sgbm.py / utils/point_cloud_utils.py
+# open3d>=0.16
