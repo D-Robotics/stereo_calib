@@ -51,16 +51,31 @@ For a heavily distorted lens, prefer `fish` or `mei`. It is recommended to try s
 
 ## 4. Install Dependencies
 
-```shell
-# opencv >= 4.5 (the contrib build is required for the mei model / cv2.omnidir)
-pip install opencv-contrib-python
-pip install numpy
-pip install matplotlib
-pip install aprilgrid
+Install the dependencies inside a virtual environment. First create and activate one (pick either **venv** or **conda**), then install from `requirements.txt`.
 
-# optional, for sgbm.py point cloud
-pip install open3d
+### 4.1 Create and activate a virtual environment
+
+Using **venv**:
+
+```shell
+python3 -m venv .venv
+source .venv/bin/activate
 ```
+
+Using **conda**:
+
+```shell
+conda create -n stereo_calib python=3.10 -y
+conda activate stereo_calib
+```
+
+### 4.2 Install dependencies
+
+```shell
+pip install -r requirements.txt
+```
+
+> For headless (no display) environments, replace `opencv-contrib-python` with `opencv-contrib-python-headless` in `requirements.txt` (see the note inside the file).
 
 ## 5. Data Preparation
 
