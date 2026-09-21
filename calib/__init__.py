@@ -13,7 +13,7 @@ from .geometry import (
     distance_stats,
 )
 from .board import BoardPattern, ChessboardPattern, AprilGridPattern
-from .base import CalibratorBase
+from .base import CalibratorBase, detect_model_from_calib_file
 
 # 导入触发模型注册
 from . import pinhole  # noqa: F401
@@ -33,4 +33,5 @@ __all__ = [
     "ChessboardPattern",
     "AprilGridPattern",
     "CalibratorBase",
+    "detect_model_from_calib_file",
 ]

@@ -28,6 +28,38 @@ import matplotlib.pyplot as plt
 from .geometry import compute_rectified_3d_points, distance_stats
 
 
+def detect_model_from_calib_file(path):
+    """从标定参数文件推断畸变模型，返回 'pinhole' / 'fish' / 'mei'。
+
+    支持本工具 save_json / save_yaml / save_opencv_yaml 产出的三种文件。
+    """
+    ext = os.path.splitext(path)[1].lower()
+    if ext == '.json':
+        with open(path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        model = str(data.get('Stereo', {}).get('Model', 'pinhole')).lower()
+        return model if model in ('pinhole', 'fish', 'mei') else 'pinhole'
+    if ext in ('.yaml', '.yml'):
+        with open(path, 'r', encoding='utf-8') as f:
+            content = f.read()
+        if 'left_camera_matrix' in content or 'image_width' in content:
+            fs = cv2.FileStorage(path, cv2.FILE_STORAGE_READ)
+            if not fs.isOpened():
+                raise IOError(f'Cannot open file: {path}')
+            dm = (fs.getNode('distortion_model').string() or 'pinhole').lower()
+            fs.release()
+        else:
+            lines = [ln for ln in content.splitlines() if not ln.lstrip().startswith('%YAML')]
+            data = yaml.safe_load('\n'.join(lines))
+            dm = str(data['stereo0']['cam0'].get('distortion_model', 'radtan')).lower()
+        if dm in ('equidistant', 'fisheye'):
+            return 'fish'
+        if dm == 'mei':
+            return 'mei'
+        return 'pinhole'
+    raise ValueError(f'Unsupported calib file: {path}')
+
+
 @dataclass
 class CalibResult:
     """模型标定阶段产出的结果，供后续重投影/位姿可视化使用。"""
@@ -1263,6 +1295,95 @@ stereo0:
             fs.write("xi_right", float(np.asarray(self.xi_r).reshape(-1)[0]))
 
         fs.release()
+
+    # ------------------------------------------------------------------
+    # 加载标定参数（仅矫正模式）
+    # ------------------------------------------------------------------
+    def load_calib_file(self, path):
+        """加载已保存的标定参数（JSON 或 YAML）并计算校正映射，用于仅矫正不标定的模式。
+
+        支持本工具 save_json / save_yaml / save_opencv_yaml 产出的三种文件：
+          - calib_{model}.json            （JSON，含 K/D/Xi/Width/Height/Rotate/Trans）
+          - stereo_{model}.yaml           （kalibr 风格）
+          - stereo_opencv_{model}.yaml    （OpenCV FileStorage）
+        """
+        ext = os.path.splitext(path)[1].lower()
+        if ext == '.json':
+            with open(path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            self._apply_loaded_json(data)
+        elif ext in ('.yaml', '.yml'):
+            self._load_yaml_file(path)
+        else:
+            raise ValueError(f'Unsupported calib file: {path} (use .json or .yaml)')
+        self.calc_map()
+        print(f'-- Load [{os.path.abspath(path)}] Success!')
+
+    def _apply_loaded_json(self, data):
+        for side, tag in (('Left', 'l'), ('Right', 'r')):
+            c = data[side]
+            setattr(self, f'width_{tag}', int(c['Width']))
+            setattr(self, f'height_{tag}', int(c['Height']))
+            setattr(self, f'intr_{tag}', self._intr_from_k(c['K']))
+            setattr(self, f'distort_{tag}', self._distort_from_list(c['D']))
+            if self.model_name == 'mei':
+                setattr(self, f'xi_{tag}',
+                        np.array([float(np.asarray(c['Xi']).reshape(-1)[0])], dtype=np.float64))
+        self.R = np.asarray(data['Rotate'], dtype=np.float64).reshape(3, 3)
+        self.t = np.asarray(data['Trans'], dtype=np.float64).reshape(3, 1)
+
+    def _load_yaml_file(self, path):
+        with open(path, 'r', encoding='utf-8') as f:
+            content = f.read()
+        if 'left_camera_matrix' in content or 'image_width' in content:
+            self._load_opencv_yaml(path)
+        else:
+            # 去掉 %YAML 指令行（PyYAML 无法解析 OpenCV 风格的 %YAML:1.0）
+            lines = [ln for ln in content.splitlines() if not ln.lstrip().startswith('%YAML')]
+            data = yaml.safe_load('\n'.join(lines))
+            stereo = data['stereo0']
+            cam0 = stereo['cam0']
+            cam1 = stereo['cam1']
+            self.width_l, self.height_l = [int(v) for v in cam0['resolution']]
+            self.width_r, self.height_r = [int(v) for v in cam1['resolution']]
+            self.intr_l = self._intr_from_k(cam0['intrinsics'])
+            self.intr_r = self._intr_from_k(cam1['intrinsics'])
+            self.distort_l = self._distort_from_list(cam0['distortion_coeffs'])
+            self.distort_r = self._distort_from_list(cam1['distortion_coeffs'])
+            T = np.asarray(cam1['T_cn_cnm1'], dtype=np.float64)
+            self.R = T[:3, :3]
+            self.t = (T[:3, 3] * 1000.0).reshape(3, 1)
+            if self.model_name == 'mei':
+                self.xi_l = np.array([float(cam1['xi_left'])], dtype=np.float64)
+                self.xi_r = np.array([float(cam1['xi_right'])], dtype=np.float64)
+
+    def _load_opencv_yaml(self, path):
+        fs = cv2.FileStorage(path, cv2.FILE_STORAGE_READ)
+        if not fs.isOpened():
+            raise IOError(f'Cannot open file: {path}')
+        self.width_l = int(fs.getNode('image_width').real())
+        self.height_l = int(fs.getNode('image_height').real())
+        self.width_r = self.width_l
+        self.height_r = self.height_l
+        self.intr_l = fs.getNode('left_camera_matrix').mat()
+        self.intr_r = fs.getNode('right_camera_matrix').mat()
+        self.distort_l = fs.getNode('left_distortion_coefficients').mat()
+        self.distort_r = fs.getNode('right_distortion_coefficients').mat()
+        self.R = fs.getNode('R').mat()
+        self.t = fs.getNode('T').mat()
+        if self.model_name == 'mei':
+            self.xi_l = np.array([float(fs.getNode('xi_left').real())], dtype=np.float64)
+            self.xi_r = np.array([float(fs.getNode('xi_right').real())], dtype=np.float64)
+        fs.release()
+
+    @staticmethod
+    def _intr_from_k(k):
+        fx, fy, cx, cy = [float(v) for v in k]
+        return np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+    def _distort_from_list(self, d):
+        arr = np.asarray(d, dtype=np.float64)
+        return arr.reshape(-1, 1) if self.model_name == 'fish' else arr.reshape(1, -1)
 
     # ------------------------------------------------------------------
     # 兼容旧格式的 load_* 方法（保持可用）

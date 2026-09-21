@@ -118,6 +118,7 @@ python calib.py --raw_dir=./data/aprilgrid_ori/raw --board_type=aprilgrid --row=
 | `--dictionary`                  | `t36h11`            | AprilGrid tag family, e.g. `t36h11` or `t36h11b1`                           |
 | `--rect_w` / `--rect_h`         | `-1`                | Rectified image size; `-1` means keep the original size                     |
 | `--model`                       | `pinhole`           | `pinhole`, `fish`, or `mei`                                                 |
+| `--load_calib`                  | (none)              | Load calibration from a JSON/YAML file and only rectify (skip calibration)  |
 | `--pose_view`                   | `camera`            | `camera`: draw camera poses in board frame; `board`: draw board poses in camera frame |
 | `--fish_fill_duplicate_points`  | (off)               | Experimental: pad AprilGrid points so every frame has the same point count  |
 
@@ -135,6 +136,24 @@ python calib.py --left_dir=./data/aprilgrid_ori/left --right_dir=./data/aprilgri
 ```
 
 When `--left_dir` and `--right_dir` are both given, `--raw_dir` and `--left_down` are ignored. Generated results are written under the parent of `--left_dir`.
+
+### 6.5 Rectify-only Mode (Load Calibration Parameters)
+
+To rectify images with an existing calibration instead of re-calibrating, pass the saved parameter file via `--load_calib`. It accepts the files produced by this tool: `calib_{model}.json`, `stereo_{model}.yaml`, or `stereo_opencv_{model}.yaml`.
+
+The model is read automatically from the file, and no board arguments are required — rectification only needs the input images and the parameter file. The input can be either pre-split left/right directories (`--left_dir` / `--right_dir`) or a single directory of combined top/bottom images (`--raw_dir`):
+
+```shell
+# pre-split left/right dirs (JSON, model auto-detected)
+python calib.py --left_dir=./data/chessboard_ori/left --right_dir=./data/chessboard_ori/right \
+    --load_calib=./data/chessboard_ori/calib_pinhole.json
+
+# single dir of combined top/bottom images (YAML, model auto-detected)
+python calib.py --raw_dir=./data/aprilgrid_ori/raw \
+    --load_calib=./data/aprilgrid_ori/stereo_mei.yaml
+```
+
+When `--load_calib` is set, calibration is skipped and only rectification is performed (the epipolar-alignment / size checks that depend on a board are also skipped).
 
 ## 7. Output
 

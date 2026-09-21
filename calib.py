@@ -26,7 +26,7 @@ import shutil
 import cv2
 import numpy as np
 
-from calib import CalibConfig, create_calibrator
+from calib import CalibConfig, create_calibrator, detect_model_from_calib_file
 from utils.str_utils import colormsg
 
 
@@ -35,6 +35,7 @@ def build_parser():
     parser.add_argument("--raw_dir", type=str, default=r'./data/chessboard_ori/raw', help='raw combined stereo image dir')
     parser.add_argument("--left_dir", type=str, default=None, help='pre-split left image dir (use with --right_dir)')
     parser.add_argument("--right_dir", type=str, default=None, help='pre-split right image dir (use with --left_dir)')
+    parser.add_argument("--load_calib", type=str, default=None, help='load calibration params from JSON/YAML and only rectify (skip calibration)')
     parser.add_argument("--board_type", type=str, default="chessboard", choices=["chessboard", "aprilgrid"],
                         help="calibration board type")
     parser.add_argument("--row", type=int, default=20, help="chessboard: inner corners per row; aprilgrid: tags per row")
@@ -60,6 +61,7 @@ def build_config(args):
         raw_dir=args.raw_dir,
         left_dir=args.left_dir,
         right_dir=args.right_dir,
+        load_calib=args.load_calib,
         board_type=args.board_type,
         row=args.row,
         col=args.col,
@@ -81,6 +83,9 @@ def main():
     cfg = build_config(args)
 
     assert cfg.model in ['pinhole', 'fish', 'mei']
+    if cfg.load_calib:
+        cfg.model = detect_model_from_calib_file(cfg.load_calib)
+        print(f'=> auto-detected model from calib file: {cfg.model}')
     model = cfg.model
 
     # =================== 1. 确定输入 + 清理旧结果 + 拆分 combine 图 ===================
@@ -158,14 +163,18 @@ def main():
     size_check_dir = os.path.join(base_dir, f'rectified_size_check_{model}')
     os.makedirs(size_check_dir, exist_ok=True)
 
-    # =================== 2. 标定 ===================
+    # =================== 2. 标定（或加载标定参数，仅矫正） ===================
     print('=> =================== 2 ====================')
     sc = create_calibrator(cfg)
-    sc.calib(dir_l=dir_l, dir_r=dir_r)
-    sc.prt_stereo_param()
-    sc.save_json(os.path.join(base_dir, f'calib_{model}.json'))
-    sc.save_yaml(os.path.join(base_dir, f'stereo_{model}.yaml'))
-    sc.save_opencv_yaml(os.path.join(base_dir, f'stereo_opencv_{model}.yaml'))
+    if cfg.load_calib:
+        sc.load_calib_file(cfg.load_calib)
+        sc.prt_stereo_param()
+    else:
+        sc.calib(dir_l=dir_l, dir_r=dir_r)
+        sc.prt_stereo_param()
+        sc.save_json(os.path.join(base_dir, f'calib_{model}.json'))
+        sc.save_yaml(os.path.join(base_dir, f'stereo_{model}.yaml'))
+        sc.save_opencv_yaml(os.path.join(base_dir, f'stereo_opencv_{model}.yaml'))
 
     # =================== 3. 极线矫正 + 尺寸/对齐校验 ===================
     print('=> =================== 3 ====================')
@@ -230,6 +239,10 @@ def main():
 
         cv2.imwrite(os.path.join(result_dir, f'{i + 1:>03}-left.png'), img_l_rectified)
         cv2.imwrite(os.path.join(result_dir, f'{i + 1:>03}-right.png'), img_r_rectified)
+
+        # 仅矫正模式：只保存矫正图，跳过依赖标定板的校验
+        if cfg.load_calib:
+            continue
 
         size_check_record = sc.verify_rectified_board_size(
             img_l_rectified,
@@ -299,65 +312,70 @@ def main():
         cv2.imwrite(os.path.join(result_dir, f'{i + 1:>03}-visual-left.png'), img_l_rectified)
         cv2.imwrite(os.path.join(result_dir, f'{i + 1:>03}-visual-right.png'), img_r_rectified)
 
-    summary_txt = os.path.join(epipolar_dir, "epipolar_alignment_summary.txt")
-    with open(summary_txt, "w", encoding="utf-8") as f:
-        if len(all_epipolar_dy) > 0:
-            all_epipolar_dy = np.asarray(all_epipolar_dy, dtype=np.float64)
+    if not cfg.load_calib:
+        summary_txt = os.path.join(epipolar_dir, "epipolar_alignment_summary.txt")
+        with open(summary_txt, "w", encoding="utf-8") as f:
+            if len(all_epipolar_dy) > 0:
+                all_epipolar_dy = np.asarray(all_epipolar_dy, dtype=np.float64)
 
-            global_mean_dy = float(np.mean(all_epipolar_dy))
-            global_median_dy = float(np.median(all_epipolar_dy))
-            global_max_dy = float(np.max(all_epipolar_dy))
+                global_mean_dy = float(np.mean(all_epipolar_dy))
+                global_median_dy = float(np.median(all_epipolar_dy))
+                global_max_dy = float(np.max(all_epipolar_dy))
 
-            summary_lines = [
-                "-- ================= Epipolar Alignment Summary =================",
-                f"-- rectify img [width, height]: [{img_l_rectified.shape[1]}, {img_l_rectified.shape[0]}]",
-                f"-- Global mean |Δy|   : {global_mean_dy:.6f} px",
-                f"-- Global median |Δy| : {global_median_dy:.6f} px",
-                f"-- Global max |Δy|    : {global_max_dy:.6f} px",
-                f"-- Used image pairs   : {len(used_records)}",
-                f"-- Skipped image pairs: {len(skipped_records)}",
-                ""
-            ]
+                summary_lines = [
+                    "-- ================= Epipolar Alignment Summary =================",
+                    f"-- rectify img [width, height]: [{img_l_rectified.shape[1]}, {img_l_rectified.shape[0]}]",
+                    f"-- Global mean |Δy|   : {global_mean_dy:.6f} px",
+                    f"-- Global median |Δy| : {global_median_dy:.6f} px",
+                    f"-- Global max |Δy|    : {global_max_dy:.6f} px",
+                    f"-- Used image pairs   : {len(used_records)}",
+                    f"-- Skipped image pairs: {len(skipped_records)}",
+                    ""
+                ]
 
-            for line in summary_lines:
-                print(line)
-                f.write(line + "\n")
+                for line in summary_lines:
+                    print(line)
+                    f.write(line + "\n")
 
-            f.write("-- ================= Used Image Pairs =================\n")
+                f.write("-- ================= Used Image Pairs =================\n")
 
-            for item in used_records:
-                line = (
-                    f"[USED] idx={item['idx']:03d} "
-                    f"mean|dy|={item['mean_dy']:.6f}px "
-                    f"min|dy|={item['min_dy']:.6f}px "
-                    f"max|dy|={item['max_dy']:.6f}px "
-                    f"points={item['num_points']}\n"
-                    f"       left : {item['left']}\n"
-                    f"       right: {item['right']}"
-                )
-                f.write(line + "\n")
+                for item in used_records:
+                    line = (
+                        f"[USED] idx={item['idx']:03d} "
+                        f"mean|dy|={item['mean_dy']:.6f}px "
+                        f"min|dy|={item['min_dy']:.6f}px "
+                        f"max|dy|={item['max_dy']:.6f}px "
+                        f"points={item['num_points']}\n"
+                        f"       left : {item['left']}\n"
+                        f"       right: {item['right']}"
+                    )
+                    f.write(line + "\n")
 
-            f.write("\n")
+                f.write("\n")
 
-            f.write("-- ================= Skipped Image Pairs =================\n")
+                f.write("-- ================= Skipped Image Pairs =================\n")
 
-            for item in skipped_records:
-                line = (
-                    f"[SKIP] idx={item['idx']:03d} "
-                    f"reason={item['reason']}\n"
-                    f"       left : {item['left']}\n"
-                    f"       right: {item['right']}"
-                )
-                f.write(line + "\n")
-        else:
-            msg = "-- No valid epipolar alignment image pairs."
-            print(msg)
-            f.write(msg + "\n")
-    print("")
-    print(f"-- Save epipolar summary: {os.path.abspath(summary_txt)}")
+                for item in skipped_records:
+                    line = (
+                        f"[SKIP] idx={item['idx']:03d} "
+                        f"reason={item['reason']}\n"
+                        f"       left : {item['left']}\n"
+                        f"       right: {item['right']}"
+                    )
+                    f.write(line + "\n")
+            else:
+                msg = "-- No valid epipolar alignment image pairs."
+                print(msg)
+                f.write(msg + "\n")
+        print("")
+        print(f"-- Save epipolar summary: {os.path.abspath(summary_txt)}")
 
     print('=================================================================================')
-    if sc.reproj_err_stereo < 0.5:
+    if cfg.load_calib:
+        print(colormsg(
+            '=> Rectification finished (loaded calibration params, no calibration performed).',
+            color='green'))
+    elif sc.reproj_err_stereo < 0.5:
         print(colormsg(
             '=> The reprojection error is less than 0.5, and the calibration is successful. Please confirm whether the image in the `rectify` directory has been corrected successfully.',
             color='green'))

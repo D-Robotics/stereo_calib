@@ -8,6 +8,7 @@ class CalibConfig:
     raw_dir: str = "./data/calib_imgs/raw"
     left_dir: str = None                 # 已分开的左目图目录（与 right_dir 一起提供时优先于 raw_dir）
     right_dir: str = None                # 已分开的右目图目录
+    load_calib: str = None               # 加载标定参数文件(json/yaml)，仅矫正不标定
     board_type: str = "chessboard"       # chessboard | aprilgrid
     row: int = 20                        # chessboard: 每行内角点 / aprilgrid: 每行 tag 数
     col: int = 11                        # chessboard: 每列内角点 / aprilgrid: 每列 tag 数
