@@ -93,3 +93,10 @@ class PinholeCalibrator(CalibratorBase):
         self.map1_r, self.map2_r = cv2.initUndistortRectifyMap(
             self.intr_r, self.distort_r, R2, P2, new_size, cv2.CV_32FC2
         )
+
+        # For a vertical (top_bottom) rig, cv2.stereoRectify already places the
+        # baseline in the y-component of P2 (P2[1,3] != 0), so the epipolar lines
+        # are vertical natively. Unlike fisheye/mei (whose stereoRectify always
+        # horizontalizes and therefore needs the extra 90 deg rotation), pinhole
+        # requires no rotation here.
+

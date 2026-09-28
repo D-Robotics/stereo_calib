@@ -14,15 +14,21 @@ class RectifiedParams(NamedTuple):
     doffs: float
 
 
-def compute_rectified_3d_points(pts_l, pts_r, rectified, eps=1e-6):
-    """Compute 3D points from rectified stereo correspondences."""
+def compute_rectified_3d_points(pts_l, pts_r, rectified, eps=1e-6, vertical=False):
+    """Compute 3D points from rectified stereo correspondences.
+
+    vertical=True 时极线为垂直方向，视差沿 y 轴（vl - vr）。
+    """
     pts_l = np.asarray(pts_l, dtype=np.float64).reshape(-1, 2)
     pts_r = np.asarray(pts_r, dtype=np.float64).reshape(-1, 2)
 
     pts3d = []
 
     for (ul, vl), (ur, vr) in zip(pts_l, pts_r):
-        disp = float(ul - ur + rectified.doffs)
+        if vertical:
+            disp = float(vl - vr + rectified.doffs)
+        else:
+            disp = float(ul - ur + rectified.doffs)
 
         if abs(disp) < eps:
             pts3d.append([np.nan, np.nan, np.nan])

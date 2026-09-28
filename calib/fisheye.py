@@ -142,6 +142,9 @@ class FisheyeCalibrator(CalibratorBase):
             self.intr_r, self.distort_r, R2, P2, new_size, cv2.CV_32F
         )
 
+        if self.is_vertical():
+            self.apply_vertical_rotation(new_size)
+
     def find_max_valid_fov_scale(self, size, new_size, flags, balance=0.0):
         """Find the largest fov_scale without black border for fisheye stereoRectify."""
         best_fov_scale = 1.0

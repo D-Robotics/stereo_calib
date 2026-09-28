@@ -14,3 +14,5 @@ data/chessboard_ori/*
 !data/chessboard_ori/raw/
 data/aprilgrid_ori/*
 !data/aprilgrid_ori/raw/
+data/chessboard_vertical_ori/*
+!data/chessboard_vertical_ori/raw/

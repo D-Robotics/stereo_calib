@@ -152,11 +152,21 @@ class MeiCalibrator(CalibratorBase):
         self.cy = float(cy)
         self.doffs = 0.0
 
-        self.HFOV = np.degrees(2.0 * np.arctan(new_size[0] / (2.0 * fx)))
-        self.VFOV = np.degrees(2.0 * np.arctan(new_size[1] / (2.0 * fy)))
+        if self.is_vertical():
+            self.apply_vertical_rotation(new_size)
+
+        rect_size = self.rectified_size if self.rectified_size is not None else new_size
+        # For a vertical rig the map has been rotated 90 deg: the two image axes
+        # (and their focal lengths) swap, so HFOV/VFOV must use the swapped axes.
+        if self.is_vertical():
+            f_h, f_v = fy, fx
+        else:
+            f_h, f_v = fx, fy
+        self.HFOV = np.degrees(2.0 * np.arctan(rect_size[0] / (2.0 * f_h)))
+        self.VFOV = np.degrees(2.0 * np.arctan(rect_size[1] / (2.0 * f_v)))
 
         print('-- Mei RECTIFY_PERSPECTIVE')
-        print('-- Rectified size:', new_size)
+        print('-- Rectified size:', rect_size)
         print('-- Rectified K:\n', self.Knew_l)
         print(
             f'-- Rectified [fx, fy, cx, cy, baseline, doffs]: '

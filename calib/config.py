@@ -14,6 +14,7 @@ class CalibConfig:
     col: int = 11                        # chessboard: 每列内角点 / aprilgrid: 每列 tag 数
     block_size: int = 60                 # chessboard 格边长
     left_down: bool = False              # combine 图中左图在下半部分
+    rig: str = "left_right"              # left_right(水平极线) | top_bottom(垂直极线/y 方向对齐)
     tag_size: float = 70.0               # aprilgrid tag 边长
     tag_space: float = 21.0              # aprilgrid tag 间距
     dictionary: str = "t36h11"           # aprilgrid 字典

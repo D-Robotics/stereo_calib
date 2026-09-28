@@ -108,10 +108,14 @@ class ChessboardPattern(BoardPattern):
             os.path.join(show_dir, f'chessboard_{frame_idx + 1}.png'),
             img_corners_show,
         )
-        cv2.namedWindow('show corners', 0)
-        cv2.resizeWindow('show corners', 640 * 2, 400)
-        cv2.imshow('show corners', img_corners_show)
-        cv2.waitKey(100)
+        try:
+            cv2.namedWindow('show corners', 0)
+            cv2.resizeWindow('show corners', 640 * 2, 400)
+            cv2.imshow('show corners', img_corners_show)
+            cv2.waitKey(100)
+        except cv2.error:
+            # 无 GUI 后端（headless）时跳过交互显示，角点叠加图已通过 imwrite 保存。
+            pass
 
         return StereoDetection(
             self.build_object_points(),
@@ -169,7 +173,9 @@ class ChessboardPattern(BoardPattern):
 
         pts_l = corners_l.reshape(-1, 2)
         pts_r = corners_r.reshape(-1, 2)
-        pts3d = compute_rectified_3d_points(pts_l, pts_r, rectified)
+        pts3d = compute_rectified_3d_points(
+            pts_l, pts_r, rectified, vertical=(self.cfg.rig == 'top_bottom')
+        )
 
         horizontal_dist = []
         vertical_dist = []
@@ -431,10 +437,14 @@ class AprilGridPattern(BoardPattern):
 
         cv2.imwrite(save_path, stereo_vis)
 
-        cv2.namedWindow("show aprilgrid", 0)
-        cv2.resizeWindow("show aprilgrid", 1280, 400)
-        cv2.imshow("show aprilgrid", stereo_vis)
-        cv2.waitKey(100)
+        try:
+            cv2.namedWindow("show aprilgrid", 0)
+            cv2.resizeWindow("show aprilgrid", 1280, 400)
+            cv2.imshow("show aprilgrid", stereo_vis)
+            cv2.waitKey(100)
+        except cv2.error:
+            # 无 GUI 后端（headless）时跳过交互显示，叠加图已通过 imwrite 保存。
+            pass
 
     def rebuild_by_global_common_tags(
             self, pts_world, pts_img_l, pts_img_r, tags_per_frame, min_common_tags=6):
@@ -624,7 +634,9 @@ class AprilGridPattern(BoardPattern):
             pts_l = np.asarray(image_points_l[tag_id], dtype=np.float64).reshape(4, 2)
             pts_r = np.asarray(image_points_r[tag_id], dtype=np.float64).reshape(4, 2)
 
-            pts3d = compute_rectified_3d_points(pts_l, pts_r, rectified)
+            pts3d = compute_rectified_3d_points(
+                pts_l, pts_r, rectified, vertical=(self.cfg.rig == 'top_bottom')
+            )
 
             center_3d = np.nanmean(pts3d, axis=0)
             center_2d = np.mean(pts_l, axis=0)

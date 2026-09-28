@@ -103,6 +103,8 @@ class CalibratorBase(ABC):
 
         # 校正后的参数，可用于视差转深度
         self.Focal = self.B = self.cx = self.cy = self.doffs = None
+        # 校正输出尺寸（垂直模式旋转后会与 cfg.rect_w/rect_h 不同）
+        self.rectified_size = None
 
         # 做remap的映射矩阵
         self.map1_l = self.map2_l = None
@@ -177,7 +179,11 @@ class CalibratorBase(ABC):
             if self.board.name == "aprilgrid":
                 aprilgrid_common_tags_per_frame.append(detection.common_tag_ids)
 
-        cv2.destroyAllWindows()
+        try:
+            cv2.destroyAllWindows()
+        except cv2.error:
+            # 无 GUI 后端（headless）时 destroyAllWindows 不可用，忽略。
+            pass
 
         if len(pts_world) < 5:
             raise RuntimeError(f"Not enough valid stereo calibration frames: {len(pts_world)}")
@@ -977,9 +983,49 @@ class CalibratorBase(ABC):
             Focal=self.Focal, B=self.B, cx=self.cx, cy=self.cy, doffs=self.doffs
         )
 
+    def is_vertical(self):
+        """是否为上下目（top_bottom）垂直极线对齐模式。"""
+        return getattr(self.cfg, 'rig', 'left_right') == 'top_bottom'
+
+    def epipolar_error(self, points_l, points_r):
+        """计算对应点的极线对齐误差。
+
+        水平模式返回 dy（行差），垂直模式返回 dx（列差）。
+        """
+        points_l = np.asarray(points_l, dtype=np.float32).reshape(-1, 2)
+        points_r = np.asarray(points_r, dtype=np.float32).reshape(-1, 2)
+        if self.is_vertical():
+            return points_l[:, 0] - points_r[:, 0]
+        return points_l[:, 1] - points_r[:, 1]
+
+    def apply_vertical_rotation(self, new_size):
+        """将水平极线校正映射旋转 90°，得到垂直（y 方向）极线对齐。
+
+        new_size 为旋转前的 (W, H)；旋转后输出尺寸为 (H, W)，主点做相应交换。
+        视差方向由 x 变为 y，且正负号保持不变（旋转为保向的刚体变换）。
+        """
+        W, H = new_size
+        self.map1_l = cv2.rotate(self.map1_l, cv2.ROTATE_90_CLOCKWISE)
+        self.map1_r = cv2.rotate(self.map1_r, cv2.ROTATE_90_CLOCKWISE)
+        # CV_32FC2 双通道映射时 map2 为 None，仅单通道(CV_32F)映射需要旋转 map2
+        if self.map2_l is not None:
+            self.map2_l = cv2.rotate(self.map2_l, cv2.ROTATE_90_CLOCKWISE)
+        if self.map2_r is not None:
+            self.map2_r = cv2.rotate(self.map2_r, cv2.ROTATE_90_CLOCKWISE)
+
+        old_cx, old_cy = self.cx, self.cy
+        self.cx = (H - 1) - old_cy
+        self.cy = old_cx
+        self.rectified_size = (H, W)
+        print(f'-- vertical epipolar alignment: rotate 90deg, size (w, h) = ({H}, {W}), cx={self.cx}, cy={self.cy}')
+
     def draw_epipolar_alignment_error(
             self, img_l_rectified, img_r_rectified, points_l, points_r, save_path):
-        """Draw rectified corner correspondences and epipolar alignment error."""
+        """Draw rectified corner correspondences and epipolar alignment error.
+
+        水平模式：左右并排拼接，对应点连线为水平线（极线沿 x 方向）。
+        垂直模式：上下拼接，对应点连线为竖直线（极线沿 y 方向），便于检查竖直极线对齐。
+        """
         if len(img_l_rectified.shape) == 2:
             img_l_vis = cv2.cvtColor(img_l_rectified, cv2.COLOR_GRAY2BGR)
         else:
@@ -990,35 +1036,44 @@ class CalibratorBase(ABC):
         else:
             img_r_vis = img_r_rectified.copy()
 
-        h = max(img_l_vis.shape[0], img_r_vis.shape[0])
-        w_l = img_l_vis.shape[1]
-        w_r = img_r_vis.shape[1]
-
-        canvas = np.zeros((h, w_l + w_r, 3), dtype=np.uint8)
-        canvas[:img_l_vis.shape[0], :w_l] = img_l_vis
-        canvas[:img_r_vis.shape[0], w_l:w_l + w_r] = img_r_vis
+        h_l, w_l = img_l_vis.shape[:2]
+        h_r, w_r = img_r_vis.shape[:2]
 
         points_l = np.asarray(points_l, dtype=np.float32).reshape(-1, 2)
         points_r = np.asarray(points_r, dtype=np.float32).reshape(-1, 2)
 
-        dy = points_l[:, 1] - points_r[:, 1]
-        abs_dy = np.abs(dy)
+        err_axis = 'dx' if self.is_vertical() else 'dy'
+        err = self.epipolar_error(points_l, points_r)
+        abs_err = np.abs(err)
 
-        mean_dy = float(np.mean(abs_dy))
-        min_dy = float(np.min(abs_dy))
-        max_dy = float(np.max(abs_dy))
+        mean_err = float(np.mean(abs_err))
+        min_err = float(np.min(abs_err))
+        max_err = float(np.max(abs_err))
 
-        for p_l, p_r, err in zip(points_l, points_r, abs_dy):
+        if self.is_vertical():
+            # 上下拼接：左（上）图在上，右（下）图在下，右图坐标整体下移 h_l。
+            canvas = np.zeros((h_l + h_r, max(w_l, w_r), 3), dtype=np.uint8)
+            canvas[:h_l, :w_l] = img_l_vis
+            canvas[h_l:h_l + h_r, :w_r] = img_r_vis
+            offset_r = (0, h_l)
+        else:
+            # 左右并排拼接：左图在左，右图在右，右图坐标整体右移 w_l。
+            canvas = np.zeros((max(h_l, h_r), w_l + w_r, 3), dtype=np.uint8)
+            canvas[:h_l, :w_l] = img_l_vis
+            canvas[:h_r, w_l:w_l + w_r] = img_r_vis
+            offset_r = (w_l, 0)
+
+        for p_l, p_r, e in zip(points_l, points_r, abs_err):
             x_l = int(round(p_l[0]))
             y_l = int(round(p_l[1]))
 
-            x_r = int(round(p_r[0])) + w_l
-            y_r = int(round(p_r[1]))
+            x_r = int(round(p_r[0])) + offset_r[0]
+            y_r = int(round(p_r[1])) + offset_r[1]
 
             color = (0, 255, 0)
-            if err > 1.0:
+            if e > 1.0:
                 color = (0, 0, 255)
-            elif err > 0.5:
+            elif e > 0.5:
                 color = (0, 255, 255)
 
             cv2.circle(canvas, (x_l, y_l), 4, color, -1)
@@ -1026,15 +1081,15 @@ class CalibratorBase(ABC):
             cv2.line(canvas, (x_l, y_l), (x_r, y_r), color, 1)
 
         text = (
-            f"Epipolar alignment | mean|dy|={mean_dy:.3f}px, "
-            f"min|dy|={min_dy:.3f}px, max|dy|={max_dy:.3f}px, points={len(abs_dy)}"
+            f"Epipolar alignment | mean|{err_axis}|={mean_err:.3f}px, "
+            f"min|{err_axis}|={min_err:.3f}px, max|{err_axis}|={max_err:.3f}px, points={len(abs_err)}"
         )
 
         cv2.putText(canvas, text, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
 
         cv2.imwrite(save_path, canvas)
 
-        return mean_dy, min_dy, max_dy, len(abs_dy)
+        return mean_err, min_err, max_err, len(abs_err)
 
     # ------------------------------------------------------------------
     # 通用工具
@@ -1060,7 +1115,9 @@ class CalibratorBase(ABC):
         print(
             f'-- camera_fx:={self.Focal} camera_fy:={self.Focal} camera_cx:={self.cx} camera_cy:={self.cy} base_line:={self.B / 1000}')
         size = (self.width_l, self.height_l)
-        if self.cfg.rect_w != -1 and self.cfg.rect_h != -1:
+        if self.rectified_size is not None:
+            new_size = self.rectified_size
+        elif self.cfg.rect_w != -1 and self.cfg.rect_h != -1:
             new_size = (self.cfg.rect_w, self.cfg.rect_h)
         else:
             new_size = size

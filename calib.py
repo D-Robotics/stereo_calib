@@ -43,6 +43,8 @@ def build_parser():
     parser.add_argument("--block_size", type=int, default=60, help='chessboard block size')
     parser.add_argument("--left_down", action="store_true",
                         help='left up right down left_down=False; left down right up left_down=True')
+    parser.add_argument("--rig", type=str, default="left_right", choices=["left_right", "top_bottom"],
+                        help='left_right: horizontal epipolar alignment; top_bottom: vertical (y-direction) epipolar alignment')
     parser.add_argument("--tag_size", type=float, default=70, help="aprilgrid tag size")
     parser.add_argument("--tag_space", type=float, default=21, help="aprilgrid tag spacing, same unit as tag_size")
     parser.add_argument("--dictionary", type=str, default="t36h11", help="aprilgrid dictionary, e.g. t36h11 or t36h11b1")
@@ -67,6 +69,7 @@ def build_config(args):
         col=args.col,
         block_size=args.block_size,
         left_down=args.left_down,
+        rig=args.rig,
         tag_size=args.tag_size,
         tag_space=args.tag_space,
         dictionary=args.dictionary,
@@ -224,6 +227,7 @@ def main():
     assert len(left_img_filepaths) == len(right_img_filepaths), \
         f'Left/right image count mismatch: {len(left_img_filepaths)} vs {len(right_img_filepaths)}'
 
+    err_axis = 'dx' if sc.is_vertical() else 'dy'
     all_epipolar_dy = []
     used_records = []
     skipped_records = []
@@ -279,7 +283,7 @@ def main():
                 points_r_rect,
                 os.path.join(epipolar_dir, f'{i + 1:>06}-epipolar.png')
             )
-            dy = np.abs(points_l_rect[:, 1] - points_r_rect[:, 1])
+            dy = np.abs(sc.epipolar_error(points_l_rect, points_r_rect))
             all_epipolar_dy.extend(dy.tolist())
             used_records.append({
                 "idx": i + 1,
@@ -293,9 +297,9 @@ def main():
 
             print(
                 f"-- Rectified epipolar {i + 1:06}: "
-                f"mean|dy|={mean_dy:.3f}px, "
-                f"min|dy|={min_dy:.3f}px, "
-                f"max|dy|={max_dy:.3f}px, "
+                f"mean|{err_axis}|={mean_dy:.3f}px, "
+                f"min|{err_axis}|={min_dy:.3f}px, "
+                f"max|{err_axis}|={max_dy:.3f}px, "
                 f"points={num_points}"
             )
         else:
@@ -325,9 +329,9 @@ def main():
                 summary_lines = [
                     "-- ================= Epipolar Alignment Summary =================",
                     f"-- rectify img [width, height]: [{img_l_rectified.shape[1]}, {img_l_rectified.shape[0]}]",
-                    f"-- Global mean |Δy|   : {global_mean_dy:.6f} px",
-                    f"-- Global median |Δy| : {global_median_dy:.6f} px",
-                    f"-- Global max |Δy|    : {global_max_dy:.6f} px",
+                    f"-- Global mean |Δ{err_axis}|   : {global_mean_dy:.6f} px",
+                    f"-- Global median |Δ{err_axis}| : {global_median_dy:.6f} px",
+                    f"-- Global max |Δ{err_axis}|    : {global_max_dy:.6f} px",
                     f"-- Used image pairs   : {len(used_records)}",
                     f"-- Skipped image pairs: {len(skipped_records)}",
                     ""

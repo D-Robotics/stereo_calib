@@ -4,14 +4,14 @@ Stereo camera calibration and epipolar rectification implemented with OpenCV. It
 
 ## 1. File Description
 
-| File / Directory            | Description                                                      |
-| --------------------------- | ---------------------------------------------------------------- |
-| [calib.py](calib.py)         | Entry point: calibration + epipolar rectification                |
-| [headless_calib.py](headless_calib.py) | Entry point for headless (no GUI) environments         |
-| [calib/](calib)             | Calibration library: base class + 3 model subclasses + 2 board strategies |
-| [sgbm.py](sgbm.py)           | SGBM disparity / depth / point cloud                             |
-| [utils/](utils)             | Helper utilities (point cloud, pseudo color, string)             |
-| [data/](data)               | Raw images (`*_ori/raw`) and generated results (`*_ori/`)        |
+| File / Directory                       | Description                                                               |
+| -------------------------------------- | ------------------------------------------------------------------------- |
+| [calib.py](calib.py)                   | Entry point: calibration + epipolar rectification                         |
+| [headless_calib.py](headless_calib.py) | Entry point for headless (no GUI) environments                            |
+| [calib/](calib)                        | Calibration library: base class + 3 model subclasses + 2 board strategies |
+| [sgbm.py](sgbm.py)                     | SGBM disparity / depth / point cloud                                      |
+| [utils/](utils)                        | Helper utilities (point cloud, pseudo color, string)                      |
+| [data/](data)                          | Raw images (`*_ori/raw`) and generated results (`*_ori/`)                 |
 
 ## 2. Calibration Boards
 
@@ -21,31 +21,31 @@ Raw images must be **combined stereo images**: the **top half is the left camera
 
 ![chessboard board](doc/board_chessboard.png)
 
-| Argument                 | Meaning                                        |
-| ------------------------ | ---------------------------------------------- |
-| `--board_type chessboard` | Select the chessboard board                     |
-| `--row` / `--col`         | Number of **inner corners** per row / column   |
-| `--block_size`            | Side length of one square (mm)                 |
+| Argument                  | Meaning                                      |
+| ------------------------- | -------------------------------------------- |
+| `--board_type chessboard` | Select the chessboard board                  |
+| `--row` / `--col`         | Number of **inner corners** per row / column |
+| `--block_size`            | Side length of one square (mm)               |
 
 ### 2.2 AprilGrid
 
 ![aprilgrid board](doc/board_aprilgrid.png)
 
-| Argument               | Meaning                                   |
-| ---------------------- | ----------------------------------------- |
+| Argument                 | Meaning                                  |
+| ------------------------ | ---------------------------------------- |
 | `--board_type aprilgrid` | Select the AprilGrid board               |
-| `--row` / `--col`       | Number of **tags** per row / column      |
-| `--tag_size`            | Side length of one AprilTag (mm)         |
-| `--tag_space`           | Gap between adjacent tags (mm)           |
-| `--dictionary`          | AprilTag family, e.g. `t36h11` (default) |
+| `--row` / `--col`        | Number of **tags** per row / column      |
+| `--tag_size`             | Side length of one AprilTag (mm)         |
+| `--tag_space`            | Gap between adjacent tags (mm)           |
+| `--dictionary`           | AprilTag family, e.g. `t36h11` (default) |
 
 ## 3. Lens Models
 
-| Model     | Description                                                                 |
-| --------- | --------------------------------------------------------------------------- |
+| Model     | Description                                                                    |
+| --------- | ------------------------------------------------------------------------------ |
 | `pinhole` | Standard pinhole model (`cv2.calibrateCamera` + `cv2.stereoCalibrateExtended`) |
-| `fish`    | Fisheye model (`cv2.fisheye`), for wide-angle / fisheye lenses              |
-| `mei`     | Mei omnidirectional model (`cv2.omnidir`), for ultra-wide / fisheye lenses  |
+| `fish`    | Fisheye model (`cv2.fisheye`), for wide-angle / fisheye lenses                 |
+| `mei`     | Mei omnidirectional model (`cv2.omnidir`), for ultra-wide / fisheye lenses     |
 
 For a heavily distorted lens, prefer `fish` or `mei`. It is recommended to try several models and pick the one with the lowest stereo reprojection error.
 
@@ -82,7 +82,7 @@ pip install -r requirements.txt
 1. Capture at least **20 stereo image pairs**.
 2. Put the raw combined images into `./data/chessboard_ori/raw` (chessboard) or `./data/aprilgrid_ori/raw` (AprilGrid), or use a custom directory via `--raw_dir`.
 3. Keep the camera and the board **stationary** during each capture. The board should occupy roughly **30% ~ 80%** of the image, be mostly centered, and include some frames at the image edges and some tilted within about ±30°.
-4. Alternatively, supply already-split left/right images via `--left_dir` / `--right_dir` (see 6.4).
+4. Alternatively, supply already-split left/right images via `--left_dir` / `--right_dir` (see 6.5).
 
 ## 6. Run Calibration
 
@@ -99,7 +99,24 @@ python calib.py --raw_dir=./data/chessboard_ori/raw --board_type=chessboard --ro
 python calib.py --raw_dir=./data/chessboard_ori/raw --board_type=chessboard --row=20 --col=11 --block_size=60 --model=mei
 ```
 
-### 6.2 AprilGrid (11 × 8 tags, 55 mm tag, 16.5 mm gap)
+### 6.2 Chessboard — Vertical (Top/Bottom) Rig
+
+For a **vertical** stereo rig (cameras stacked top/bottom instead of side by side), add `--rig=top_bottom` to switch to **vertical (y-direction) epipolar alignment**. The `--rig` flag (from **camera rig**, i.e. how the stereo camera pair is mounted) selects the **baseline orientation**: `left_right` = side-by-side (default, horizontal epipolar lines), `top_bottom` = stacked vertically (vertical epipolar lines). The example dataset `./data/chessboard_vertical_ori/raw` is such a rig: in its combined images the **top camera sits at the bottom** and the **bottom camera sits at the top**, so `--left_down` is also required (left = bottom half).
+
+```shell
+# pinhole model
+python calib.py --raw_dir=./data/chessboard_vertical_ori/raw --board_type=chessboard --row=20 --col=11 --block_size=60 --left_down --rig=top_bottom --model=pinhole
+
+# fisheye model
+python calib.py --raw_dir=./data/chessboard_vertical_ori/raw --board_type=chessboard --row=20 --col=11 --block_size=60 --left_down --rig=top_bottom --model=fish
+
+# Mei omnidirectional model
+python calib.py --raw_dir=./data/chessboard_vertical_ori/raw --board_type=chessboard --row=20 --col=11 --block_size=60 --left_down --rig=top_bottom --model=mei
+```
+
+All three lens models (`pinhole`, `fish`, `mei`) support vertical alignment. In `top_bottom` mode the epipolar alignment error is reported along `dx` (column difference) instead of `dy`.
+
+### 6.3 AprilGrid (11 × 8 tags, 55 mm tag, 16.5 mm gap)
 
 ```shell
 # pinhole model
@@ -117,27 +134,28 @@ python calib.py --raw_dir=./data/aprilgrid_ori/raw --board_type=aprilgrid --row=
 > python headless_calib.py --raw_dir=./data/chessboard_ori/raw --board_type=chessboard --row=20 --col=11 --block_size=60 --model=pinhole
 > ```
 
-### 6.3 Full Command-line Arguments
+### 6.4 Full Command-line Arguments
 
-| Argument                        | Default             | Description                                                                 |
-| ------------------------------- | ------------------- | --------------------------------------------------------------------------- |
-| `--raw_dir`                     | `./data/chessboard_ori/raw` | Directory of raw combined stereo images                              |
-| `--left_dir` / `--right_dir`    | (none)              | Pre-split left / right image dirs; when both set, take priority over `--raw_dir` |
-| `--board_type`                  | `chessboard`        | `chessboard` or `aprilgrid`                                                 |
-| `--row`                         | `20`                | Chessboard: inner corners per row; AprilGrid: tags per row                  |
-| `--col`                         | `11`                | Chessboard: inner corners per column; AprilGrid: tags per column            |
-| `--block_size`                  | `60`                | Chessboard square side length (mm)                                          |
-| `--left_down`                   | (off)               | Off: left up / right down; On: left down / right up                          |
-| `--tag_size`                    | `70`                | AprilGrid tag side length (mm)                                              |
-| `--tag_space`                   | `21`                | AprilGrid tag gap (mm)                                                      |
-| `--dictionary`                  | `t36h11`            | AprilGrid tag family, e.g. `t36h11` or `t36h11b1`                           |
-| `--rect_w` / `--rect_h`         | `-1`                | Rectified image size; `-1` means keep the original size                     |
-| `--model`                       | `pinhole`           | `pinhole`, `fish`, or `mei`                                                 |
-| `--load_calib`                  | (none)              | Load calibration from a JSON/YAML file and only rectify (skip calibration)  |
-| `--pose_view`                   | `camera`            | `camera`: draw camera poses in board frame; `board`: draw board poses in camera frame |
-| `--fish_fill_duplicate_points`  | (off)               | Experimental: pad AprilGrid points so every frame has the same point count  |
+| Argument                       | Default                     | Description                                                                                                                                                |
+| ------------------------------ | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--raw_dir`                    | `./data/chessboard_ori/raw` | Directory of raw combined stereo images                                                                                                                    |
+| `--left_dir` / `--right_dir`   | (none)                      | Pre-split left / right image dirs; when both set, take priority over `--raw_dir`                                                                           |
+| `--board_type`                 | `chessboard`                | `chessboard` or `aprilgrid`                                                                                                                                |
+| `--row`                        | `20`                        | Chessboard: inner corners per row; AprilGrid: tags per row                                                                                                 |
+| `--col`                        | `11`                        | Chessboard: inner corners per column; AprilGrid: tags per column                                                                                           |
+| `--block_size`                 | `60`                        | Chessboard square side length (mm)                                                                                                                         |
+| `--left_down`                  | (off)                       | Off: left up / right down; On: left down / right up                                                                                                        |
+| `--rig`                        | `left_right`                | Baseline orientation (camera rig, i.e. how the stereo pair is mounted): `left_right` = horizontal epipolar; `top_bottom` = vertical (y-direction) epipolar |
+| `--tag_size`                   | `70`                        | AprilGrid tag side length (mm)                                                                                                                             |
+| `--tag_space`                  | `21`                        | AprilGrid tag gap (mm)                                                                                                                                     |
+| `--dictionary`                 | `t36h11`                    | AprilGrid tag family, e.g. `t36h11` or `t36h11b1`                                                                                                          |
+| `--rect_w` / `--rect_h`        | `-1`                        | Rectified image size; `-1` means keep the original size                                                                                                    |
+| `--model`                      | `pinhole`                   | `pinhole`, `fish`, or `mei`                                                                                                                                |
+| `--load_calib`                 | (none)                      | Load calibration from a JSON/YAML file and only rectify (skip calibration)                                                                                 |
+| `--pose_view`                  | `camera`                    | `camera`: draw camera poses in board frame; `board`: draw board poses in camera frame                                                                      |
+| `--fish_fill_duplicate_points` | (off)                       | Experimental: pad AprilGrid points so every frame has the same point count                                                                                 |
 
-### 6.4 Pre-split Left/Right Images
+### 6.5 Pre-split Left/Right Images
 
 Instead of combined (top/bottom) images, you can point directly at two directories that already hold the left and right images separately. The two directories must contain the **same number** of images, with matching file names in the same sorted order.
 
@@ -152,7 +170,7 @@ python calib.py --left_dir=./data/aprilgrid_ori/left --right_dir=./data/aprilgri
 
 When `--left_dir` and `--right_dir` are both given, `--raw_dir` and `--left_down` are ignored. Generated results are written under the parent of `--left_dir`.
 
-### 6.5 Rectify-only Mode (Load Calibration Parameters)
+### 6.6 Rectify-only Mode (Load Calibration Parameters)
 
 To rectify images with an existing calibration instead of re-calibrating, pass the saved parameter file via `--load_calib`. It accepts the files produced by this tool: `calib_{model}.json`, `stereo_{model}.yaml`, or `stereo_opencv_{model}.yaml`.
 
@@ -174,19 +192,19 @@ When `--load_calib` is set, calibration is skipped and only rectification is per
 
 After a successful run, the following are produced under the parent of `raw_dir` (e.g. `./data/chessboard_ori`):
 
-| Item                             | Description                                      |
-| -------------------------------- | ------------------------------------------------ |
-| `left/`, `right/`                | Split left / right raw images                     |
-| `chessboard/` or `aprilgrid/`    | Detected corner / tag visualization               |
-| `rectify_{model}/`               | Rectified left / right images                     |
-| `pose_distribution_{model}/`     | Board / camera pose distribution                  |
-| `reproject_distribution_{model}/` | Reprojection error distribution                  |
-| `reproject_overlay_{model}/`     | Reprojected points overlaid on the images         |
-| `epipolar_alignment_{model}/`    | Epipolar alignment check images + summary         |
-| `rectified_size_check_{model}/`  | Rectified board physical-size check               |
-| `calib_{model}.json`             | Calibration result (JSON)                         |
-| `stereo_{model}.yaml`            | Calibration result (YAML)                         |
-| `stereo_opencv_{model}.yaml`     | Calibration result (OpenCV FileStorage YAML)      |
+| Item                              | Description                                  |
+| --------------------------------- | -------------------------------------------- |
+| `left/`, `right/`                 | Split left / right raw images                |
+| `chessboard/` or `aprilgrid/`     | Detected corner / tag visualization          |
+| `rectify_{model}/`                | Rectified left / right images                |
+| `pose_distribution_{model}/`      | Board / camera pose distribution             |
+| `reproject_distribution_{model}/` | Reprojection error distribution              |
+| `reproject_overlay_{model}/`      | Reprojected points overlaid on the images    |
+| `epipolar_alignment_{model}/`     | Epipolar alignment check images + summary    |
+| `rectified_size_check_{model}/`   | Rectified board physical-size check          |
+| `calib_{model}.json`              | Calibration result (JSON)                    |
+| `stereo_{model}.yaml`             | Calibration result (YAML)                    |
+| `stereo_opencv_{model}.yaml`      | Calibration result (OpenCV FileStorage YAML) |
 
 ## 8. Verify Results
 
