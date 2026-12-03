@@ -6,6 +6,8 @@ from .config import (
     create_calibrator,
     register_board,
     register_model,
+    load_target_spec,
+    resolve_board_args,
 )
 from .geometry import (
     RectifiedParams,
@@ -13,7 +15,7 @@ from .geometry import (
     distance_stats,
 )
 from .board import BoardPattern, ChessboardPattern, AprilGridPattern
-from .base import CalibratorBase, detect_model_from_calib_file
+from .base import CalibratorBase, detect_model_from_calib_file, sibling_dir
 
 # 导入触发模型注册
 from . import pinhole  # noqa: F401
@@ -26,6 +28,8 @@ __all__ = [
     "create_calibrator",
     "register_board",
     "register_model",
+    "load_target_spec",
+    "resolve_board_args",
     "RectifiedParams",
     "compute_rectified_3d_points",
     "distance_stats",
@@ -34,4 +38,5 @@ __all__ = [
     "AprilGridPattern",
     "CalibratorBase",
     "detect_model_from_calib_file",
+    "sibling_dir",
 ]

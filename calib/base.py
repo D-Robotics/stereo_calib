@@ -60,6 +60,16 @@ def detect_model_from_calib_file(path):
     raise ValueError(f'Unsupported calib file: {path}')
 
 
+def sibling_dir(dir_l, name):
+    """图片目录同级的输出目录。
+
+    按字面路径取上一级（os.path.abspath 只做路径归一化，不解析软链接）：图片目录本身是软链接时，
+    "<软链接>/.." 会被内核解析到链接目标所在的目录，结果就写到了别处；这里保证与 run_calib.sh
+    的结果目录（同样按字面路径取上一级）一致。
+    """
+    return os.path.join(os.path.dirname(os.path.abspath(dir_l)), name)
+
+
 @dataclass
 class CalibResult:
     """模型标定阶段产出的结果，供后续重投影/位姿可视化使用。"""
@@ -154,20 +164,32 @@ class CalibratorBase(ABC):
         valid_images_l = []
         valid_images_r = []
         aprilgrid_common_tags_per_frame = []
+        skipped_frames = []
 
         assert len(images_l) > 0
         for i in range(len(images_l)):
-            print(f'-- {images_l[i]} {images_r[i]}')
+            if i == 0 or (i + 1) % 10 == 0:
+                print(f'-- 角点检测进度 {i + 1:03}/{len(images_l)}')
             img_l = cv2.imread(images_l[i], cv2.IMREAD_GRAYSCALE)
             img_r = cv2.imread(images_r[i], cv2.IMREAD_GRAYSCALE)
+            if img_l is None or img_r is None:
+                # 坏文件/断掉的软链接：跳过并记录（否则下一行取 shape 就崩）
+                skipped_frames.append(os.path.basename(images_l[i]))
+                print(f'-- 角点检测 {i + 1:03}: 跳过 {os.path.basename(images_l[i])}（图像无法读取: '
+                      f'{images_l[i] if img_l is None else images_r[i]}）')
+                continue
 
             self.height_l, self.width_l = img_l.shape
             self.height_r, self.width_r = img_r.shape
 
-            show_dir = os.path.join(dir_l, '..', self.board.name)
+            show_dir = sibling_dir(dir_l, self.board.name)
             detection = self.board.detect_pair(img_l, img_r, show_dir, i)
 
             if detection is None:
+                # 左右目没有同时看到足够的标定板（AprilGrid 要求共有 tag >= 2），本帧不参与标定
+                skipped_frames.append(os.path.basename(images_l[i]))
+                print(f'-- 角点检测 {i + 1:03}: 跳过 {os.path.basename(images_l[i])}'
+                      f'（左右目未同时检出足够的标定板角点）')
                 continue
 
             pts_world.append(detection.obj_pts)
@@ -184,6 +206,9 @@ class CalibratorBase(ABC):
         except cv2.error:
             # 无 GUI 后端（headless）时 destroyAllWindows 不可用，忽略。
             pass
+
+        print(f'-- 角点检测完成: {len(pts_world)}/{len(images_l)} 帧检出标定板，'
+              f'{len(skipped_frames)} 帧跳过' + (f'（{", ".join(skipped_frames)}）' if skipped_frames else ''))
 
         if len(pts_world) < 5:
             raise RuntimeError(f"Not enough valid stereo calibration frames: {len(pts_world)}")
@@ -238,7 +263,7 @@ class CalibratorBase(ABC):
         print(f'-- Manual all stereo reprojection error: {manual_rms_all}')
 
         # ====================== Draw reprojection overlay ======================
-        reproj_dir = os.path.join(dir_l, '..', f'reproject_overlay_{self.model_name}')
+        reproj_dir = sibling_dir(dir_l, f'reproject_overlay_{self.model_name}')
         os.makedirs(reproj_dir, exist_ok=True)
 
         all_reproj_l, all_reproj_r = self.compute_all_reprojected_corners_from_stereo(
@@ -263,18 +288,20 @@ class CalibratorBase(ABC):
                 img_l,
                 result.reproj_img_l[i],
                 all_reproj_l[i],
-                os.path.join(reproj_dir, f'{i + 1:03}-{base_l}-left-overlay.png')
+                os.path.join(reproj_dir, f'{i + 1:03}-{base_l}-left-overlay.png'),
+                error_threshold=self.cfg.reproj_spec
             )
 
             self.draw_reproject_overlay(
                 img_r,
                 result.reproj_img_r[i],
                 all_reproj_r[i],
-                os.path.join(reproj_dir, f'{i + 1:03}-{base_r}-right-overlay.png')
+                os.path.join(reproj_dir, f'{i + 1:03}-{base_r}-right-overlay.png'),
+                error_threshold=self.cfg.reproj_spec
             )
 
         # ====================== Draw all corners distribution ======================
-        reproj_dir = os.path.join(dir_l, '..', f'reproject_distribution_{self.model_name}')
+        reproj_dir = sibling_dir(dir_l, f'reproject_distribution_{self.model_name}')
         os.makedirs(reproj_dir, exist_ok=True)
 
         image_size_l = (self.width_l, self.height_l)
@@ -333,10 +360,13 @@ class CalibratorBase(ABC):
             ymax=bar_ymax
         )
 
+        # 逐帧误差表：左右目不同步、拍摄时板子在动、遮挡等问题的帧会明显偏大，便于挑出来剔除
+        self.report_per_frame_errors(per_view_left, per_view_right, valid_images_l, result.valid_indices, reproj_dir)
+
         print(f'-- Save corner distribution images: {os.path.abspath(reproj_dir)}')
 
         # ====================== Draw calibration pose distribution ======================
-        pose_dir = os.path.join(dir_l, '..', f'pose_distribution_{self.model_name}')
+        pose_dir = sibling_dir(dir_l, f'pose_distribution_{self.model_name}')
         os.makedirs(pose_dir, exist_ok=True)
 
         pose_rows, pose_cols, pose_block_size = self.board.pose_params()
@@ -405,6 +435,55 @@ class CalibratorBase(ABC):
             per_view_right.append(rms_r)
 
         return np.array(per_view_left), np.array(per_view_right)
+
+    def report_per_frame_errors(self, per_view_left, per_view_right, valid_images_l, valid_indices, save_dir):
+        """打印并保存逐帧 RMS 重投影误差，标出明显偏大的帧，并列出没进入优化的帧。
+
+        逐帧误差用的是双目联合估计的板位姿，所以某一帧左右目观测不一致（左右目不同步、拍的时候
+        板子在动、遮挡/模糊）时，这一帧的残差会明显大于其他帧。判据：该帧左/右 RMS 的较大值
+        > max(3 x 各帧中位数, 2 x 合格线)。只做提示、不自动剔除——剔不剔由人看着数据决定。
+        valid_indices：进入优化的帧在 valid_images_l 里的下标（cv2.omnidir 会剔除初始位姿估计失败的帧）；
+        None 表示全部参与。
+        """
+        left = np.asarray(per_view_left, dtype=np.float64).ravel()
+        right = np.asarray(per_view_right, dtype=np.float64).ravel()
+        worst = np.maximum(left, right)
+        median = float(np.median(worst)) if worst.size else 0.0
+        thr = max(3.0 * median, 2.0 * self.cfg.reproj_spec)
+
+        if valid_indices is not None:
+            used_of = {int(k): j for j, k in enumerate(valid_indices)}
+        else:
+            used_of = {i: i for i in range(len(left))}
+
+        lines = ['-- 逐帧重投影 RMS 误差（px）: 序号 文件 | 左 | 右 | 判读']
+        n_flag = 0
+        dropped = []
+        self.per_frame_flagged = []
+        for i, path in enumerate(valid_images_l):
+            name = os.path.basename(path)
+            if i not in used_of:
+                dropped.append(name)
+                lines.append(f'--   {i + 1:03} {name} |   -   |   -   | 未进入优化：初始位姿估计失败，被 OpenCV 剔除')
+                continue
+            j = used_of[i]
+            flag = bool(worst[j] > thr)
+            n_flag += int(flag)
+            if flag:
+                self.per_frame_flagged.append(name)
+            lines.append(
+                f'--   {i + 1:03} {name} | {left[j]:.3f} | {right[j]:.3f} | '
+                + ('明显偏大：左右目不一致，建议核对后剔除' if flag else '')
+            )
+        for line in lines:
+            print(line)
+        print(f'-- 进入优化的帧: {len(used_of)}/{len(valid_images_l)}'
+              + (f'（被剔除: {", ".join(dropped)}）' if dropped else ''))
+        print(f'-- 逐帧判读阈值 {thr:.3f} px（3 x 各帧中位数 {median:.3f} 与 2 x 合格线 '
+              f'{2 * self.cfg.reproj_spec:g} 取大）；{n_flag}/{len(used_of)} 帧明显偏大')
+        with open(os.path.join(save_dir, 'per_frame_reprojection.txt'), 'w', encoding='utf-8') as f:
+            f.write('\n'.join(lines) + '\n')
+            f.write(f'-- used {len(used_of)}/{len(valid_images_l)}\n-- threshold {thr:.6f}\n')
 
     # ------------------------------------------------------------------
     # 重投影与位姿可视化
@@ -1020,7 +1099,8 @@ class CalibratorBase(ABC):
         print(f'-- vertical epipolar alignment: rotate 90deg, size (w, h) = ({H}, {W}), cx={self.cx}, cy={self.cy}')
 
     def draw_epipolar_alignment_error(
-            self, img_l_rectified, img_r_rectified, points_l, points_r, save_path):
+            self, img_l_rectified, img_r_rectified, points_l, points_r, save_path,
+            spec_px=0.5):
         """Draw rectified corner correspondences and epipolar alignment error.
 
         水平模式：左右并排拼接，对应点连线为水平线（极线沿 x 方向）。
@@ -1071,9 +1151,9 @@ class CalibratorBase(ABC):
             y_r = int(round(p_r[1])) + offset_r[1]
 
             color = (0, 255, 0)
-            if e > 1.0:
+            if e > 2.0 * spec_px:
                 color = (0, 0, 255)
-            elif e > 0.5:
+            elif e > spec_px:
                 color = (0, 255, 255)
 
             cv2.circle(canvas, (x_l, y_l), 4, color, -1)
