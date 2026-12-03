@@ -26,7 +26,7 @@ import shutil
 import cv2
 import numpy as np
 
-from calib import CalibConfig, create_calibrator, detect_model_from_calib_file
+from calib import CalibConfig, create_calibrator, detect_model_from_calib_file, resolve_board_args, sibling_dir
 from utils.str_utils import colormsg
 
 
@@ -36,18 +36,21 @@ def build_parser():
     parser.add_argument("--left_dir", type=str, default=None, help='pre-split left image dir (use with --right_dir)')
     parser.add_argument("--right_dir", type=str, default=None, help='pre-split right image dir (use with --left_dir)')
     parser.add_argument("--load_calib", type=str, default=None, help='load calibration params from JSON/YAML and only rectify (skip calibration)')
-    parser.add_argument("--board_type", type=str, default="chessboard", choices=["chessboard", "aprilgrid"],
-                        help="calibration board type")
-    parser.add_argument("--row", type=int, default=20, help="chessboard: inner corners per row; aprilgrid: tags per row")
-    parser.add_argument("--col", type=int, default=11, help="chessboard: inner corners per col; aprilgrid: tags per col")
-    parser.add_argument("--block_size", type=int, default=60, help='chessboard block size')
+    parser.add_argument("--target", type=str, default=None,
+                        help='kalibr 风格标定板 yaml（aprilgrid/checkerboard），可省去 --board_type/--row/--col/--tag_size/--tag_space 等板参数；'
+                             '显式传入的 CLI 板参数优先级高于 target 文件')
+    parser.add_argument("--board_type", type=str, default=None, choices=["chessboard", "aprilgrid"],
+                        help="calibration board type (default: chessboard, or from --target)")
+    parser.add_argument("--row", type=int, default=None, help="chessboard: inner corners per row; aprilgrid: tags per row (default: 20, or from --target)")
+    parser.add_argument("--col", type=int, default=None, help="chessboard: inner corners per col; aprilgrid: tags per col (default: 11, or from --target)")
+    parser.add_argument("--block_size", type=int, default=None, help='chessboard block size (default: 60, or from --target)')
     parser.add_argument("--left_down", action="store_true",
                         help='left up right down left_down=False; left down right up left_down=True')
     parser.add_argument("--rig", type=str, default="left_right", choices=["left_right", "top_bottom"],
                         help='left_right: horizontal epipolar alignment; top_bottom: vertical (y-direction) epipolar alignment')
-    parser.add_argument("--tag_size", type=float, default=70, help="aprilgrid tag size")
-    parser.add_argument("--tag_space", type=float, default=21, help="aprilgrid tag spacing, same unit as tag_size")
-    parser.add_argument("--dictionary", type=str, default="t36h11", help="aprilgrid dictionary, e.g. t36h11 or t36h11b1")
+    parser.add_argument("--tag_size", type=float, default=None, help="aprilgrid tag size (default: 70, or from --target)")
+    parser.add_argument("--tag_space", type=float, default=None, help="aprilgrid tag spacing, same unit as tag_size (default: 21, or from --target)")
+    parser.add_argument("--dictionary", type=str, default=None, help="aprilgrid dictionary, e.g. t36h11 or t36h11b1 (default: t36h11, or from --target)")
     parser.add_argument("--rect_w", type=int, default=-1, help='rectify image width')
     parser.add_argument("--rect_h", type=int, default=-1, help='rectify image height')
     parser.add_argument("--model", type=str, default='pinhole', help='opt [pinhole, fish, mei]')
@@ -55,6 +58,10 @@ def build_parser():
                         help="camera: draw camera poses in board frame; board: draw board poses in camera frame")
     parser.add_argument("--fish_fill_duplicate_points", action="store_true",
                         help="Only for experiment: duplicate AprilGrid stereo points to make every frame have the same point count.")
+    parser.add_argument("--reproj_spec", type=float, default=0.5,
+                        help='双目重投影误差合格线(px)，默认 0.5 以 640x544 图像为基准；更大分辨率的相机应按图像对角线尺寸的平方根比例放宽')
+    parser.add_argument("--epi_spec", type=float, default=0.5,
+                        help='极线误差图着色阈值(px)：绿 <= 阈值 < 黄 <= 2x阈值 < 红；默认 0.5，基准同 --reproj_spec')
     return parser
 
 
@@ -78,11 +85,17 @@ def build_config(args):
         model=args.model,
         pose_view=args.pose_view,
         fish_fill_duplicate_points=args.fish_fill_duplicate_points,
+        reproj_spec=args.reproj_spec,
+        epi_spec=args.epi_spec,
     )
 
 
 def main():
     args = build_parser().parse_args()
+
+    # 板参数三级解析：CLI 显式参数 > --target 文件 > 默认值
+    resolve_board_args(args, args.target)
+
     cfg = build_config(args)
 
     assert cfg.model in ['pinhole', 'fish', 'mei']
@@ -112,16 +125,17 @@ def main():
 
         # 拆分 combine 图（上下拼接 -> 左右图）
         if os.path.exists(raw_dir):
+            n_split = 0
             for raw_filename in sorted(os.listdir(raw_dir)):
-                print('=> -------------------------------')
-                print(f'=> {raw_filename}')
                 raw_filepath = os.path.join(raw_dir, raw_filename)
                 raw_img = cv2.imread(raw_filepath, cv2.IMREAD_GRAYSCALE)
                 if raw_img is None:
                     print(f'=> skip non-image file: {raw_filename}')
                     continue
                 height, width = raw_img.shape
-                print(f'=> height: {height}, width: {width}')
+                n_split += 1
+                if n_split % 20 == 1:
+                    print(f'=> 拆分进度: {n_split} 张')
                 if cfg.left_down:
                     right_img = raw_img[:height // 2, :]
                     left_img = raw_img[height // 2:, :]
@@ -132,6 +146,7 @@ def main():
                 os.makedirs(dir_r, exist_ok=True)
                 cv2.imwrite(os.path.join(dir_l, f'left{raw_filename[-8:]}'), left_img)
                 cv2.imwrite(os.path.join(dir_r, f'right{raw_filename[-8:]}'), right_img)
+            print(f'=> 拆分完成: 共 {n_split} 对')
 
     # 清理旧结果（输入目录 raw/left/right 受保护，不会被误删）
     protected = {os.path.abspath(cfg.raw_dir), dir_l, dir_r}
@@ -235,10 +250,24 @@ def main():
         filedir, left_filename = os.path.split(left_img_filepaths[i])
         _, right_filename = os.path.split(right_img_filepaths[i])
 
-        print(f'=> Rectify img: {left_img_filepaths[i]} {right_img_filepaths[i]}')
-        img_l_rectified, img_r_rectified = sc.rectify_img(left_img_filepaths[i], right_img_filepaths[i])
+        if i == 0 or (i + 1) % 10 == 0:
+            print(f'=> 矫正进度 {i + 1:03}/{len(left_img_filepaths)}')
+        img_l = cv2.imread(left_img_filepaths[i], cv2.IMREAD_COLOR)
+        img_r = cv2.imread(right_img_filepaths[i], cv2.IMREAD_COLOR)
+        if img_l is None or img_r is None:
+            # 坏文件/断掉的软链接：跳过并记录，不让整轮校验在校验阶段崩掉
+            bad = left_img_filepaths[i] if img_l is None else right_img_filepaths[i]
+            print(f'-- 矫正 {i + 1:03}: 图像无法读取，跳过: {bad}')
+            skipped_records.append({
+                "idx": i + 1,
+                "left": left_img_filepaths[i],
+                "right": right_img_filepaths[i],
+                "reason": "image_unreadable",
+            })
+            continue
+        img_l_rectified, img_r_rectified = sc.rectify_img(img_l, img_r)
 
-        result_dir = os.path.join(filedir, '..', f'rectify_{model}')
+        result_dir = sibling_dir(filedir, f'rectify_{model}')
         os.makedirs(result_dir, exist_ok=True)
 
         cv2.imwrite(os.path.join(result_dir, f'{i + 1:>03}-left.png'), img_l_rectified)
@@ -256,9 +285,13 @@ def main():
             error_ratio_threshold=3.0
         )
         if size_check_record is not None:
-            print(f"-- Rectified size check {i + 1:06}: {size_check_record}")
+            a = size_check_record.get('tag_size_stats') or size_check_record.get('horizontal')
+            b = size_check_record.get('tag_pitch_stats') or size_check_record.get('vertical')
+            fa = f"{a['mean_abs_err_ratio']:.2f}%" if a else "N/A"
+            fb = f"{b['mean_abs_err_ratio']:.2f}%" if b else "N/A"
+            print(f"-- 尺寸校验 {i + 1:03}: 边长误差 {fa} | 间距误差 {fb}")
         else:
-            print(f"-- Rectified size check {i + 1:06}: board not detected, skip.")
+            print(f"-- 尺寸校验 {i + 1:03}: 未检出板，跳过")
 
         if len(img_l_rectified.shape) == 3:
             img_l_gray_rectified = cv2.cvtColor(img_l_rectified, cv2.COLOR_BGR2GRAY)
@@ -281,7 +314,8 @@ def main():
                 img_r_rectified,
                 points_l_rect,
                 points_r_rect,
-                os.path.join(epipolar_dir, f'{i + 1:>06}-epipolar.png')
+                os.path.join(epipolar_dir, f'{i + 1:>06}-epipolar.png'),
+                spec_px=cfg.epi_spec
             )
             dy = np.abs(sc.epipolar_error(points_l_rect, points_r_rect))
             all_epipolar_dy.extend(dy.tolist())
@@ -295,13 +329,7 @@ def main():
                 "num_points": int(num_points),
             })
 
-            print(
-                f"-- Rectified epipolar {i + 1:06}: "
-                f"mean|{err_axis}|={mean_dy:.3f}px, "
-                f"min|{err_axis}|={min_dy:.3f}px, "
-                f"max|{err_axis}|={max_dy:.3f}px, "
-                f"points={num_points}"
-            )
+            print(f"-- 极线校验 {i + 1:03}: mean|{err_axis}|={mean_dy:.3f}px (max {max_dy:.2f})")
         else:
             print(f"-- Rectified epipolar {i + 1:06}: board not detected, skip.")
             skipped_records.append({
@@ -379,13 +407,15 @@ def main():
         print(colormsg(
             '=> Rectification finished (loaded calibration params, no calibration performed).',
             color='green'))
-    elif sc.reproj_err_stereo < 0.5:
+    elif sc.reproj_err_stereo < cfg.reproj_spec:
         print(colormsg(
-            '=> The reprojection error is less than 0.5, and the calibration is successful. Please confirm whether the image in the `rectify` directory has been corrected successfully.',
+            f'=> The reprojection error is less than {cfg.reproj_spec:g}, and the calibration is successful. '
+            f'Please confirm whether the images in the `rectify` directory are correctly rectified.',
             color='green'))
     else:
         print(colormsg(
-            '=> The reprojection error is greater than 0.5, and the calibration failed. Please collect the checkerboard image again..'))
+            f'=> The reprojection error is greater than {cfg.reproj_spec:g}, and the calibration failed. '
+            f'Check the per-frame reprojection report (frames with unusually large error) and recollect the calibration board images.'))
     print('=================================================================================')
 
 

@@ -39,6 +39,37 @@ Raw images must be **combined stereo images**: the **top half is the left camera
 | `--tag_space`            | Gap between adjacent tags (mm)           |
 | `--dictionary`           | AprilTag family, e.g. `t36h11` (default) |
 
+### 2.3 Board Parameters via Target File (`--target`)
+
+Instead of passing `--board_type / --row / --col / --tag_size / --tag_space` (or `--block_size`) on the command line, you can describe the board once in a **kalibr-style target yaml** and pass it with `--target`:
+
+```shell
+python calib.py --raw_dir=./data/aprilgrid_ori/raw --target=./target_new.yaml --model=pinhole
+```
+
+Example `target_new.yaml` (aprilgrid):
+
+```yaml
+target_type: 'aprilgrid' #gridtype
+tagCols: 6               #number of apriltags
+tagRows: 6               #number of apriltags
+tagSize: 0.055           #size of apriltag, edge to edge [m]
+tagSpacing: 0.3          #ratio of space between tags to tagSize
+```
+
+Supported keys:
+
+| target_type    | kalibr-style keys (lengths in **meters**)                                                              | repo-style keys (lengths in **mm**)                                              |
+| -------------- | ------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------- |
+| `aprilgrid`    | `tagCols` / `tagRows` / `tagSize` / `tagSpacing` (ratio) / optional `tagFamily`                          | `row` / `col` / `tag_size` / `tag_space` / `dictionary`                           |
+| `checkerboard` | `boardCols` / `boardRows` / `spacingMeters`                                                              | `row` / `col` / `block_size`                                                     |
+
+Notes:
+
+- `tagCols` (horizontal) maps to `--row`, `tagRows` (vertical) maps to `--col` — both count tags for aprilgrid and inner corners for checkerboard.
+- Precedence: an **explicit CLI flag overrides the target file**, and the target file overrides the built-in defaults.
+- `--target` works the same with `headless_calib.py` (arguments are forwarded unchanged).
+
 ## 3. Lens Models
 
 | Model     | Description                                                                    |
@@ -140,6 +171,7 @@ python calib.py --raw_dir=./data/aprilgrid_ori/raw --board_type=aprilgrid --row=
 | ------------------------------ | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `--raw_dir`                    | `./data/chessboard_ori/raw` | Directory of raw combined stereo images                                                                                                                    |
 | `--left_dir` / `--right_dir`   | (none)                      | Pre-split left / right image dirs; when both set, take priority over `--raw_dir`                                                                           |
+| `--target`                     | (none)                      | Kalibr-style board yaml (`aprilgrid` / `checkerboard`), see section 2.3; explicit CLI board flags override it                                               |
 | `--board_type`                 | `chessboard`                | `chessboard` or `aprilgrid`                                                                                                                                |
 | `--row`                        | `20`                        | Chessboard: inner corners per row; AprilGrid: tags per row                                                                                                 |
 | `--col`                        | `11`                        | Chessboard: inner corners per column; AprilGrid: tags per column                                                                                           |
