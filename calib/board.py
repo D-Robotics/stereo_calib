@@ -285,12 +285,17 @@ class AprilGridPattern(BoardPattern):
 
         return tag_points
 
+    # cv2.cornerSubPix 的细化窗口/终止条件，与 aprilgrid 库 Detector.detect() 内部一致
+    SUBPIX_WIN = (5, 5)
+    SUBPIX_ZONE = (-1, -1)
+    SUBPIX_CRIT = (cv2.TERM_CRITERIA_EPS + cv2.TermCriteria_COUNT, 40, 0.001)
+
     def detect_points(self, gray):
         """Detect AprilGrid and return dict: tag_id -> image corners."""
         try:
-            detections = self.detector.detect(gray)
+            detections = self._detect_tags(gray)
         except cv2.error as e:
-            print(f"[WARN] AprilGrid detect failed: {e}")
+            print(f"[WARN] AprilGrid detect failed: {e.func}: {e.err}")
             return {}
 
         image_points = {}
@@ -305,6 +310,70 @@ class AprilGridPattern(BoardPattern):
             image_points[tag_id] = corners
 
         return image_points
+
+    def _detect_tags(self, gray):
+        """AprilTag 检测，流程与 aprilgrid 库 Detector.detect() 一致，但逐个 quad 做亚像素细化。
+
+        库实现把每个候选 quad 交给 cv2.cornerSubPix 细化，标定板贴到画面边缘时细化窗口越界，
+        OpenCV 断言会让整帧抛异常，整帧被丢掉——而贴边的帧恰恰是约束镜头边缘畸变最需要的。
+        这里单个 quad 细化失败只丢弃该 quad，其余 tag 照常返回；正常帧的结果与库实现逐位一致。
+        角点落在图像外的 quad（被画面边界切掉的 tag）同样丢弃，其角点不可信。
+        """
+        det = self.detector
+        if not hasattr(det, "apriltag_quad_thresh") or not hasattr(det, "tag_family"):
+            # 库版本内部接口不同，退回库自带的 detect()
+            return det.detect(gray)
+
+        blurred = cv2.GaussianBlur(gray, (3, 3), 1)
+        ratio = 1.0
+        small = blurred
+        if max(gray.shape) > det.large_image_threshold:
+            ratio = det.large_image_threshold / max(gray.shape)
+            small = cv2.resize(blurred, None, None, ratio, ratio)
+
+        quads = det.apriltag_quad_thresh(small)
+        h, w = gray.shape[:2]
+        kept = []
+        for quad in quads:
+            if ratio < 1:
+                quad = self._refine_quad(small, quad)
+                if quad is None:
+                    continue
+                quad = quad / ratio
+            quad = self._refine_quad(gray, quad)
+            if quad is None:
+                continue
+            pts = quad.reshape(4, 2)
+            if pts[:, 0].min() < 0 or pts[:, 1].min() < 0 \
+                    or pts[:, 0].max() > w - 1 or pts[:, 1].max() > h - 1:
+                continue
+            kept.append(quad)
+
+        if len(kept) < len(quads):
+            print(f"-- AprilGrid: {len(quads) - len(kept)} 个候选 quad 贴到画面边缘被丢弃，"
+                  f"本帧保留 {len(kept)} 个")
+
+        detections = det.tag_family.decodeQuad(kept, gray) if kept else []
+        return self._dedupe(detections)
+
+    @classmethod
+    def _refine_quad(cls, img, quad):
+        try:
+            return cv2.cornerSubPix(
+                img, quad.astype(np.float32), cls.SUBPIX_WIN, cls.SUBPIX_ZONE, cls.SUBPIX_CRIT
+            )
+        except cv2.error:
+            return None
+
+    @staticmethod
+    def _dedupe(detections):
+        """同一 tag id 保留面积最大的检测结果（同 aprilgrid.filter_duplicate_detections）。"""
+        best = {}
+        for det in detections:
+            area = cv2.contourArea(np.asarray(det.corners, dtype=np.float32))
+            if det.tag_id not in best or area > best[det.tag_id][0]:
+                best[det.tag_id] = (area, det)
+        return [item[1] for item in best.values()]
 
     def collect_common_points(self, image_points_l, image_points_r, min_common_tags=2):
         common_tag_ids = sorted(
@@ -363,14 +432,8 @@ class AprilGridPattern(BoardPattern):
             save_path=vis_path
         )
 
-        print(
-            f"-- AprilGrid frame {frame_idx + 1}: "
-            f"left_tags={len(image_points_l)}, "
-            f"right_tags={len(image_points_r)}, "
-            f"common_tags={len(common_tag_ids)}, "
-            f"common_points={obj_pts.shape[0]}, "
-            f"vis={vis_path}"
-        )
+        if frame_idx % 10 == 0:
+            print(f"-- AprilGrid 检测进度 {frame_idx + 1} 帧（本帧共 {len(common_tag_ids)}/36 tag）")
 
         return StereoDetection(
             obj_pts, corners_l, corners_r, common_tag_ids=common_tag_ids
